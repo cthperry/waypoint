@@ -122,4 +122,45 @@ public class FileTransferServiceTests
         Assert.Equal(0, queue.Pending);
         Assert.Equal(3, Directory.GetFiles(dst).Length);
     }
+
+    [Fact]
+    public void Failed_overwrite_keeps_the_existing_destination()
+    {
+        if (!OperatingSystem.IsWindows()) return; // 檔案鎖定只有 Windows 會強制執行
+        using var tmp = new TempDir();
+        var src = tmp.Dir("src");
+        var dst = tmp.Dir("dst");
+        var source = Path.Combine(src, "a.txt");
+        File.WriteAllText(source, "new");
+        File.WriteAllText(Path.Combine(dst, "a.txt"), "old");
+
+        TransferResult result;
+        using (File.Open(source, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [source], dst, ConflictPolicy.Overwrite));
+        }
+
+        Assert.Single(result.Errors);
+        Assert.Equal("old", Read(Path.Combine(dst, "a.txt")));
+        Assert.Equal(["a.txt"], Directory.GetFiles(dst).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public void Overwrite_replaces_a_folder_and_leaves_no_temporary_items()
+    {
+        using var tmp = new TempDir();
+        var src = Directory.CreateDirectory(Path.Combine(tmp.Path, "src", "case")).FullName;
+        var dst = tmp.Dir("dst");
+        File.WriteAllText(Path.Combine(src, "new.txt"), "N");
+        var existing = Directory.CreateDirectory(Path.Combine(dst, "case")).FullName;
+        File.WriteAllText(Path.Combine(existing, "old.txt"), "O");
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Move, [src], dst, ConflictPolicy.Overwrite));
+
+        Assert.Equal(1, result.Succeeded);
+        Assert.True(File.Exists(Path.Combine(dst, "case", "new.txt")));
+        Assert.False(File.Exists(Path.Combine(dst, "case", "old.txt")));
+        Assert.Equal(["case"], Directory.GetFileSystemEntries(dst).Select(Path.GetFileName));
+        Assert.False(Directory.Exists(src));
+    }
 }

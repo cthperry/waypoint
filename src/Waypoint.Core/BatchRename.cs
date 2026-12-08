@@ -74,11 +74,19 @@ public static class BatchRenamePlanner
             var stem = isDirectory ? oldName : Path.GetFileNameWithoutExtension(oldName);
             var ext = isDirectory ? string.Empty : Path.GetExtension(oldName);
 
+            string? itemProblem = ruleProblem;
             if (ruleProblem is null && rules.Find.Length > 0)
             {
-                stem = regex is not null
-                    ? regex.Replace(stem, rules.Replace)
-                    : stem.Replace(rules.Find, rules.Replace, StringComparison.Ordinal);
+                try
+                {
+                    stem = regex is not null
+                        ? regex.Replace(stem, rules.Replace)
+                        : stem.Replace(rules.Find, rules.Replace, StringComparison.Ordinal);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    itemProblem = "規則運算式執行逾時，請簡化規則";
+                }
             }
 
             stem = rules.Case switch
@@ -96,7 +104,7 @@ public static class BatchRenamePlanner
             }
 
             var newName = stem + ext;
-            items.Add(new RenamePlanItem(dir, oldName, newName, ruleProblem));
+            items.Add(new RenamePlanItem(dir, oldName, newName, itemProblem));
         }
 
         return new RenamePlan(Validate(items));

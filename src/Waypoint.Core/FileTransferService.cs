@@ -87,8 +87,7 @@ public sealed class FileTransferService
                             succeeded++;
                             break;
                         case ConflictPolicy.Overwrite:
-                            DeleteExisting(target);
-                            Transfer(job.Kind, source, target, isDirectory, cancellationToken);
+                            ReplaceExisting(job.Kind, source, target, isDirectory, cancellationToken);
                             succeeded++;
                             break;
                     }
@@ -106,10 +105,82 @@ public sealed class FileTransferService
         return new TransferResult(succeeded, skipped, errors);
     }
 
-    private static void DeleteExisting(string target)
+    /// <summary>
+    /// 覆蓋：先把來源完整放到暫存名稱，成功後才把舊項目改名備份、換上新項目，最後刪除備份。
+    /// 任何一步失敗都會還原，舊項目不會因為來源讀取失敗而遺失。
+    /// </summary>
+    private static void ReplaceExisting(TransferKind kind, string source, string target, bool isDirectory, CancellationToken ct)
     {
-        if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
-        else if (File.Exists(target)) File.Delete(target);
+        var directory = Path.GetDirectoryName(target)!;
+        var staging = Path.Combine(directory, ".wp-staging-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Transfer(kind, source, staging, isDirectory, ct);
+        }
+        catch
+        {
+            TryDelete(staging);
+            throw;
+        }
+
+        var backup = Path.Combine(directory, ".wp-backup-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            MoveItem(target, backup);
+        }
+        catch
+        {
+            Unstage(kind, staging, source);
+            throw;
+        }
+
+        try
+        {
+            MoveItem(staging, target);
+        }
+        catch
+        {
+            TryMove(backup, target);
+            Unstage(kind, staging, source);
+            throw;
+        }
+
+        TryDelete(backup);
+    }
+
+    private static void Unstage(TransferKind kind, string staging, string source)
+    {
+        if (kind == TransferKind.Copy) TryDelete(staging);
+        else TryMove(staging, source);
+    }
+
+    private static void MoveItem(string from, string to)
+    {
+        if (Directory.Exists(from)) Directory.Move(from, to);
+        else File.Move(from, to);
+    }
+
+    private static void TryMove(string from, string to)
+    {
+        try
+        {
+            if (PathUtils.Exists(from)) MoveItem(from, to);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+            else if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     private static void Transfer(TransferKind kind, string source, string target, bool isDirectory, CancellationToken ct)

@@ -111,4 +111,16 @@ public class BatchRenameTests
         var plan = new RenamePlan([new RenamePlanItem("/x", "a", "b", "與現有項目同名")]);
         Assert.Throws<InvalidOperationException>(() => BatchRenamer.Apply(plan));
     }
+
+    [Fact]
+    public void A_regex_that_times_out_is_reported_instead_of_throwing()
+    {
+        using var tmp = new TempDir();
+        var a = tmp.File(new string('a', 40) + "!.txt");
+
+        var plan = BatchRenamePlanner.Plan([a], new RenameRules { Find = "(a+)+$", Replace = "x", UseRegex = true });
+
+        Assert.Equal("規則運算式執行逾時，請簡化規則", plan.Items[0].Problem);
+        Assert.False(plan.CanApply);
+    }
 }
