@@ -110,6 +110,21 @@ public static class BatchRenamePlanner
         return new RenamePlan(Validate(items));
     }
 
+    private static readonly HashSet<string> ReservedNames = new(
+        new[] { "CON", "PRN", "AUX", "NUL" }
+            .Concat(Enumerable.Range(1, 9).Select(n => $"COM{n}"))
+            .Concat(Enumerable.Range(1, 9).Select(n => $"LPT{n}"))
+            .Concat(["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"]),
+        StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Windows 保留的裝置名稱（CON、NUL、COM1 等），不論後面接什麼副檔名都不能用。</summary>
+    internal static bool IsReservedDeviceName(string name)
+    {
+        var dot = name.IndexOf('.');
+        var stem = (dot >= 0 ? name[..dot] : name).TrimEnd(' ');
+        return ReservedNames.Contains(stem);
+    }
+
     private static List<RenamePlanItem> Validate(List<RenamePlanItem> items)
     {
         var comparer = NameComparer;
@@ -127,6 +142,8 @@ public static class BatchRenamePlanner
                 problem = "含有不允許的字元";
             else if (item.NewName.EndsWith('.') || item.NewName.EndsWith(' '))
                 problem = "名稱結尾不能是句點或空白";
+            else if (IsReservedDeviceName(item.NewName))
+                problem = "是 Windows 保留的裝置名稱";
             else if (newCounts[item.NewPath] > 1)
                 problem = "與其他新名稱重複";
             else if (item.Changed

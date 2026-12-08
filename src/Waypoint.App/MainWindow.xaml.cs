@@ -309,10 +309,14 @@ public sealed partial class MainWindow : Window
             JobStatusText.Text = $"復原失敗：{ex.Message}";
         }
 
-        if (CurrentTab is { } tab)
+        // 改名可能是在別的分頁做的，所以重新整理所有正在顯示這些資料夾的窗格。
+        var folders = journal.Applied.Select(i => i.Directory).Distinct().ToList();
+        var panes = Tabs.TabItems.OfType<TabViewItem>()
+            .Select(i => i.Tag).OfType<TabContext>()
+            .SelectMany(t => new[] { t.Left, t.Right });
+        foreach (var pane in panes)
         {
-            await tab.Left.RefreshAsync();
-            await tab.Right.RefreshAsync();
+            if (folders.Any(f => PathUtils.AreSame(f, pane.CurrentPath))) await pane.RefreshAsync();
         }
     }
 

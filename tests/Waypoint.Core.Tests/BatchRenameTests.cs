@@ -123,4 +123,26 @@ public class BatchRenameTests
         Assert.Equal("規則運算式執行逾時，請簡化規則", plan.Items[0].Problem);
         Assert.False(plan.CanApply);
     }
+
+    [Theory]
+    [InlineData("con")]
+    [InlineData("NUL")]
+    [InlineData("com1")]
+    public void Reserved_device_names_are_rejected_in_the_preview(string replacement)
+    {
+        using var tmp = new TempDir();
+        var a = tmp.File("a.txt");
+        var plan = BatchRenamePlanner.Plan([a], new RenameRules { Find = "a", Replace = replacement });
+        Assert.Equal("是 Windows 保留的裝置名稱", plan.Items[0].Problem);
+        Assert.False(plan.CanApply);
+    }
+
+    [Fact]
+    public void Names_that_only_start_with_a_device_name_are_allowed()
+    {
+        using var tmp = new TempDir();
+        var a = tmp.File("a.txt");
+        var plan = BatchRenamePlanner.Plan([a], new RenameRules { Find = "a", Replace = "console" });
+        Assert.Null(plan.Items[0].Problem);
+    }
 }

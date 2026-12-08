@@ -192,22 +192,28 @@ public sealed class FileTransferService
             return;
         }
 
-        if (kind == TransferKind.Copy)
+        bool sameVolume = string.Equals(Path.GetPathRoot(source), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase);
+        if (kind == TransferKind.Move && sameVolume)
         {
-            CopyDirectory(source, target, ct);
+            Directory.Move(source, target);
             return;
         }
 
-        bool sameVolume = string.Equals(Path.GetPathRoot(source), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase);
-        if (sameVolume)
+        // 資料夾複製（或跨磁碟移動）先複製到暫存名稱，全部成功才改成正式名稱；
+        // 中途失敗就刪掉暫存，目的地不會留下不完整的資料夾。
+        var staging = Path.Combine(Path.GetDirectoryName(target)!, ".wp-staging-" + Guid.NewGuid().ToString("N"));
+        try
         {
-            Directory.Move(source, target);
+            CopyDirectory(source, staging, ct);
+            Directory.Move(staging, target);
         }
-        else
+        catch
         {
-            CopyDirectory(source, target, ct);
-            Directory.Delete(source, recursive: true);
+            TryDelete(staging);
+            throw;
         }
+
+        if (kind == TransferKind.Move) Directory.Delete(source, recursive: true);
     }
 
     private static void CopyDirectory(string source, string target, CancellationToken ct)
@@ -220,7 +226,30 @@ public sealed class FileTransferService
         }
         foreach (var dir in Directory.EnumerateDirectories(source))
         {
-            CopyDirectory(dir, Path.Combine(target, Path.GetFileName(dir)), ct);
+            ct.ThrowIfCancellationRequested();
+            var destination = Path.Combine(target, Path.GetFileName(dir));
+            var info = new DirectoryInfo(dir);
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                // 連結資料夾（junction / symlink）保留成連結，不跟進去，避免指回上層時無限遞迴。
+                CopyLink(info, destination);
+                continue;
+            }
+            CopyDirectory(dir, destination, ct);
+        }
+    }
+
+    private static void CopyLink(DirectoryInfo link, string destination)
+    {
+        var linkTarget = link.LinkTarget
+            ?? throw new IOException($"「{link.Name}」是無法辨識的連結資料夾，目前不支援複製。");
+        try
+        {
+            Directory.CreateSymbolicLink(destination, linkTarget);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"「{link.Name}」是連結資料夾，無法建立對應的連結（可能需要開發人員模式或系統管理員權限）。", ex);
         }
     }
 }

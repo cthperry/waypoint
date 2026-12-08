@@ -163,4 +163,49 @@ public class FileTransferServiceTests
         Assert.Equal(["case"], Directory.GetFileSystemEntries(dst).Select(Path.GetFileName));
         Assert.False(Directory.Exists(src));
     }
+
+    [Fact]
+    public void Failed_folder_copy_leaves_nothing_at_the_destination()
+    {
+        if (!OperatingSystem.IsWindows()) return; // 檔案鎖定只有 Windows 會強制執行
+        using var tmp = new TempDir();
+        var folder = Directory.CreateDirectory(Path.Combine(tmp.Path, "src", "case")).FullName;
+        var dst = tmp.Dir("dst");
+        File.WriteAllText(Path.Combine(folder, "a.txt"), "A");
+        var locked = Path.Combine(folder, "b.txt");
+        File.WriteAllText(locked, "B");
+
+        TransferResult result;
+        using (File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [folder], dst));
+        }
+
+        Assert.Single(result.Errors);
+        Assert.Empty(Directory.GetFileSystemEntries(dst));
+    }
+
+    [Fact]
+    public void Copying_a_folder_with_a_link_back_to_itself_does_not_recurse()
+    {
+        using var tmp = new TempDir();
+        var folder = Directory.CreateDirectory(Path.Combine(tmp.Path, "src", "case")).FullName;
+        var dst = tmp.Dir("dst");
+        File.WriteAllText(Path.Combine(folder, "a.txt"), "A");
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(folder, "loop"), folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return; // 這台機器不允許建立連結，無法測試
+        }
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [folder], dst));
+
+        Assert.False(result.HasErrors);
+        Assert.Equal("A", Read(Path.Combine(dst, "case", "a.txt")));
+        var copiedLink = new DirectoryInfo(Path.Combine(dst, "case", "loop"));
+        Assert.Equal(folder, copiedLink.LinkTarget);
+    }
 }
