@@ -56,4 +56,39 @@ public static class PathUtils
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         return string.Equals(c, p, comparison) || c.StartsWith(p + Path.DirectorySeparatorChar, comparison);
     }
+
+    /// <summary>
+    /// 把路徑中每一層的連結資料夾（junction / symlink）換成實際位置，用來判斷兩個路徑是不是同一個地方。
+    /// 讀不到的部分維持原樣。
+    /// </summary>
+    public static string ResolveRealPath(string path) => ResolveRealPath(path, depth: 0);
+
+    private static string ResolveRealPath(string path, int depth)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (depth > 32) return full;
+        var root = Path.GetPathRoot(full) ?? string.Empty;
+        var current = root;
+        var parts = full[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var part in parts)
+        {
+            current = Path.Combine(current, part);
+            try
+            {
+                var info = new DirectoryInfo(current);
+                if (info.Exists && info.LinkTarget is not null && info.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+                {
+                    current = ResolveRealPath(target.FullName, depth + 1);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+        return Path.TrimEndingDirectorySeparator(current);
+    }
+
+    /// <summary>和 <see cref="IsSameOrInside"/> 相同，但先解開連結資料夾，避免透過別名把資料夾放進自己裡面。</summary>
+    public static bool IsSameOrInsideResolved(string child, string parent) =>
+        IsSameOrInside(child, parent) || IsSameOrInside(ResolveRealPath(child), ResolveRealPath(parent));
 }

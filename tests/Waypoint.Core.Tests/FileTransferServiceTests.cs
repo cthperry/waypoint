@@ -208,4 +208,26 @@ public class FileTransferServiceTests
         var copiedLink = new DirectoryInfo(Path.Combine(dst, "case", "loop"));
         Assert.Equal(folder, copiedLink.LinkTarget);
     }
+
+    [Fact]
+    public void Copying_a_folder_into_an_alias_of_itself_is_rejected()
+    {
+        using var tmp = new TempDir();
+        var folder = Directory.CreateDirectory(Path.Combine(tmp.Path, "src", "case")).FullName;
+        File.WriteAllText(Path.Combine(folder, "a.txt"), "A");
+        var alias = Path.Combine(tmp.Path, "alias");
+        try
+        {
+            Directory.CreateSymbolicLink(alias, folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return; // 這台機器不允許建立連結，無法測試
+        }
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [folder], alias));
+
+        Assert.Single(result.Errors);
+        Assert.Equal(["a.txt"], Directory.GetFileSystemEntries(folder).Select(Path.GetFileName));
+    }
 }

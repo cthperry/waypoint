@@ -56,7 +56,7 @@ public sealed class FileTransferService
                 {
                     throw new FileNotFoundException("來源已不存在。", source);
                 }
-                if (isDirectory && PathUtils.IsSameOrInside(job.DestinationDirectory, source))
+                if (isDirectory && PathUtils.IsSameOrInsideResolved(job.DestinationDirectory, source))
                 {
                     throw new IOException("不能把資料夾放進它自己裡面。");
                 }
@@ -113,9 +113,15 @@ public sealed class FileTransferService
     {
         var directory = Path.GetDirectoryName(target)!;
         var staging = Path.Combine(directory, ".wp-staging-" + Guid.NewGuid().ToString("N"));
+        SourceCleanupException? cleanupFailure = null;
         try
         {
             Transfer(kind, source, staging, isDirectory, ct);
+        }
+        catch (SourceCleanupException ex)
+        {
+            // 暫存複本是完整的，繼續完成替換；來源殘留留給使用者處理。
+            cleanupFailure = ex;
         }
         catch
         {
@@ -146,6 +152,7 @@ public sealed class FileTransferService
         }
 
         TryDelete(backup);
+        if (cleanupFailure is not null) throw cleanupFailure;
     }
 
     private static void Unstage(TransferKind kind, string staging, string source)
@@ -213,8 +220,22 @@ public sealed class FileTransferService
             throw;
         }
 
-        if (kind == TransferKind.Move) Directory.Delete(source, recursive: true);
+        if (kind == TransferKind.Move)
+        {
+            try
+            {
+                Directory.Delete(source, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 複本已經完整放到目的地，只是來源刪不乾淨：保留複本，回報來源需要手動清理。
+                throw new SourceCleanupException($"已完整複製到目的地，但無法刪除來源：{ex.Message}", ex);
+            }
+        }
     }
+
+    /// <summary>跨磁碟移動時，目的地已完整，但來源沒刪乾淨。</summary>
+    private sealed class SourceCleanupException(string message, Exception inner) : IOException(message, inner);
 
     private static void CopyDirectory(string source, string target, CancellationToken ct)
     {
