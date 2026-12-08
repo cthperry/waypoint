@@ -220,7 +220,7 @@ public sealed partial class MainWindow : Window
         JobStatusText.Text = summary;
 
         await source.RefreshAsync();
-        if (!PathUtils.AreSame(source.CurrentPath, target.CurrentPath)) await target.RefreshAsync();
+        await target.RefreshAsync();
     }
 
     private async Task<ConflictPolicy?> AskConflictPolicyAsync(int conflicts, string destinationName)
@@ -285,7 +285,7 @@ public sealed partial class MainWindow : Window
         }
 
         await source.RefreshAsync();
-        if (!PathUtils.AreSame(source.CurrentPath, other.CurrentPath)) await other.RefreshAsync();
+        await other.RefreshAsync();
     }
 
     private async Task UndoRenameAsync()
@@ -336,7 +336,7 @@ public sealed partial class MainWindow : Window
             : $"有 {errors.Count} 個項目無法刪除（{errors[0]}）";
 
         await source.RefreshAsync();
-        if (!PathUtils.AreSame(source.CurrentPath, other.CurrentPath)) await other.RefreshAsync();
+        await other.RefreshAsync();
     }
 
     private async void OnUndoRenameClick(object sender, RoutedEventArgs e) => await UndoRenameAsync();
