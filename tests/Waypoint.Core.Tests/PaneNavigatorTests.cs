@@ -60,3 +60,30 @@ public class PaneNavigatorTests
         Assert.Null(PathUtils.GetParent(crumbs[0].Path));
     }
 }
+
+public class PathUtilsTests
+{
+    [Fact]
+    public void Unique_name_adds_copy_suffix_before_the_extension()
+    {
+        using var tmp = new TempDir();
+        tmp.File("a.txt");
+        Assert.Equal("a - 複本.txt", PathUtils.UniqueName(tmp.Path, "a.txt", isDirectory: false));
+        tmp.File("a - 複本.txt");
+        Assert.Equal("a - 複本 (2).txt", PathUtils.UniqueName(tmp.Path, "a.txt", isDirectory: false));
+        Assert.Equal("new.txt", PathUtils.UniqueName(tmp.Path, "new.txt", isDirectory: false));
+    }
+
+    [Fact]
+    public void Same_or_inside_detects_nested_paths_only()
+    {
+        using var tmp = new TempDir();
+        var a = tmp.Dir("a");
+        var ab = Directory.CreateDirectory(Path.Combine(a, "b")).FullName;
+        var abc = tmp.Dir("abc");
+
+        Assert.True(PathUtils.IsSameOrInside(ab, a));
+        Assert.True(PathUtils.IsSameOrInside(a, a));
+        Assert.False(PathUtils.IsSameOrInside(abc, a));
+    }
+}

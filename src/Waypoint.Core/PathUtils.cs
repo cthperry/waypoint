@@ -31,4 +31,29 @@ public static class PathUtils
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)),
             comparison);
     }
+
+    /// <summary>目的地已有同名項目時，產生「名稱 - 複本」、「名稱 - 複本 (2)」…這類不重複的名稱。</summary>
+    public static string UniqueName(string directory, string name, bool isDirectory)
+    {
+        if (!Exists(Path.Combine(directory, name))) return name;
+        var stem = isDirectory ? name : Path.GetFileNameWithoutExtension(name);
+        var ext = isDirectory ? string.Empty : Path.GetExtension(name);
+        var candidate = $"{stem} - 複本{ext}";
+        for (int n = 2; Exists(Path.Combine(directory, candidate)); n++)
+        {
+            candidate = $"{stem} - 複本 ({n}){ext}";
+        }
+        return candidate;
+    }
+
+    public static bool Exists(string path) => File.Exists(path) || Directory.Exists(path);
+
+    /// <summary>child 是否等於 parent 或位於 parent 之下。</summary>
+    public static bool IsSameOrInside(string child, string parent)
+    {
+        var c = Path.TrimEndingDirectorySeparator(Path.GetFullPath(child));
+        var p = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(c, p, comparison) || c.StartsWith(p + Path.DirectorySeparatorChar, comparison);
+    }
 }

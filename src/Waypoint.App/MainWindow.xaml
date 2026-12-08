@@ -6,6 +6,10 @@
     Title="Waypoint">
 
     <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Modifiers="Control" Key="T" Invoked="OnNewTabAccelerator" />
             <KeyboardAccelerator Modifiers="Control" Key="W" Invoked="OnCloseTabAccelerator" />
@@ -15,5 +19,17 @@
                  TabCloseRequested="OnTabCloseRequested"
                  SelectionChanged="OnTabSelectionChanged"
                  AutomationProperties.Name="分頁" />
+        <Grid Grid.Row="1" ColumnSpacing="12" Padding="16,6,16,8"
+              BorderThickness="0,1,0,0" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="JobStatusText" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                       Text="F5 複製到另一側・F6 移動・F2 批次改名・Delete 刪除到資源回收筒"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <Button x:Name="UndoRenameButton" Grid.Column="1" Content="復原上次改名 (Ctrl+Z)"
+                    Visibility="Collapsed" Click="OnUndoRenameClick" />
+        </Grid>
     </Grid>
 </Window>

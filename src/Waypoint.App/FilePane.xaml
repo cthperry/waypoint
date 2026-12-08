@@ -53,8 +53,21 @@
             </Grid>
 
             <ListView x:Name="FileList" Grid.Row="2" SelectionMode="Extended"
-                      DoubleTapped="OnListDoubleTapped" KeyDown="OnListKeyDown"
+                      DoubleTapped="OnListDoubleTapped" KeyDown="OnListKeyDown" RightTapped="OnListRightTapped"
                       AutomationProperties.Name="檔案清單">
+                <ListView.ContextFlyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem Text="開啟" KeyboardAcceleratorTextOverride="Enter" Click="OnMenuOpen" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="複製到另一側" KeyboardAcceleratorTextOverride="F5" Click="OnMenuCopy" />
+                        <MenuFlyoutItem Text="移動到另一側" KeyboardAcceleratorTextOverride="F6" Click="OnMenuMove" />
+                        <MenuFlyoutItem Text="批次改名…" KeyboardAcceleratorTextOverride="F2" Click="OnMenuRename" />
+                        <MenuFlyoutItem Text="刪除到資源回收筒" KeyboardAcceleratorTextOverride="Delete" Click="OnMenuDelete" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="複製路徑" Click="OnMenuCopyPath" />
+                        <MenuFlyoutItem Text="在檔案總管中顯示" Click="OnMenuReveal" />
+                    </MenuFlyout>
+                </ListView.ContextFlyout>
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="local:FileItem">
                         <Grid ColumnSpacing="8">

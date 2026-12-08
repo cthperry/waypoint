@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Waypoint.Core;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 using Windows.UI.Core;
 
@@ -32,6 +33,21 @@ public sealed partial class FilePane : UserControl
 
     /// <summary>在清單按 Tab，要求把焦點移到另一側窗格。</summary>
     public event EventHandler? SwitchPaneRequested;
+
+    /// <summary>要求主視窗執行複製、移動、改名、刪除或復原。</summary>
+    public event EventHandler<PaneCommand>? CommandRequested;
+
+    public string CurrentPath => Navigator.CurrentPath;
+
+    /// <summary>目前選取項目的完整路徑。</summary>
+    public IReadOnlyList<string> SelectedPaths =>
+        FileList.SelectedItems.OfType<FileItem>().Select(i => i.Entry.FullPath).ToList();
+
+    /// <summary>目前清單中（套用篩選後）所有項目的完整路徑。</summary>
+    public IReadOnlyList<string> VisiblePaths =>
+        (FileList.ItemsSource as IEnumerable<FileItem>)?.Select(i => i.Entry.FullPath).ToList() ?? [];
+
+    public void ShowStatus(string message) => StatusText.Text = message;
 
     public PaneNavigator Navigator => _nav ?? throw new InvalidOperationException("窗格尚未連結瀏覽狀態。");
 
@@ -214,6 +230,73 @@ public sealed partial class FilePane : UserControl
                 e.Handled = true;
                 SwitchPaneRequested?.Invoke(this, EventArgs.Empty);
                 break;
+            case VirtualKey.F5:
+                e.Handled = true;
+                Request(PaneCommand.Copy);
+                break;
+            case VirtualKey.F6:
+                e.Handled = true;
+                Request(PaneCommand.Move);
+                break;
+            case VirtualKey.F2:
+                e.Handled = true;
+                Request(PaneCommand.Rename);
+                break;
+            case VirtualKey.Delete:
+                e.Handled = true;
+                Request(PaneCommand.Delete);
+                break;
+            case VirtualKey.Z when InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down):
+                e.Handled = true;
+                Request(PaneCommand.UndoRename);
+                break;
+        }
+    }
+
+    private void Request(PaneCommand command) => CommandRequested?.Invoke(this, command);
+
+    private void OnListRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is FileItem item && !FileList.SelectedItems.Contains(item))
+        {
+            FileList.SelectedItem = item;
+        }
+    }
+
+    private void OnMenuOpen(object sender, RoutedEventArgs e)
+    {
+        if (FileList.SelectedItem is FileItem item) Open(item);
+    }
+
+    private void OnMenuCopy(object sender, RoutedEventArgs e) => Request(PaneCommand.Copy);
+
+    private void OnMenuMove(object sender, RoutedEventArgs e) => Request(PaneCommand.Move);
+
+    private void OnMenuRename(object sender, RoutedEventArgs e) => Request(PaneCommand.Rename);
+
+    private void OnMenuDelete(object sender, RoutedEventArgs e) => Request(PaneCommand.Delete);
+
+    private void OnMenuCopyPath(object sender, RoutedEventArgs e)
+    {
+        var paths = SelectedPaths;
+        if (paths.Count == 0) paths = [CurrentPath];
+        var package = new DataPackage();
+        package.SetText(string.Join(Environment.NewLine, paths));
+        Clipboard.SetContent(package);
+        StatusText.Text = paths.Count == 1 ? "已複製路徑" : $"已複製 {paths.Count} 個路徑";
+    }
+
+    private void OnMenuReveal(object sender, RoutedEventArgs e)
+    {
+        var target = SelectedPaths.FirstOrDefault();
+        var arguments = target is null ? $"\"{CurrentPath}\"" : $"/select,\"{target}\"";
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", arguments) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"無法開啟檔案總管：{ex.Message}";
         }
     }
 }

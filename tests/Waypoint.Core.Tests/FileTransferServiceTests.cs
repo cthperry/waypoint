@@ -1,0 +1,125 @@
+namespace Waypoint.Core.Tests;
+
+public class FileTransferServiceTests
+{
+    private static string Read(string path) => File.ReadAllText(path);
+
+    [Fact]
+    public void Copies_files_and_folders_recursively()
+    {
+        using var tmp = new TempDir();
+        var src = tmp.Dir("src");
+        var dst = tmp.Dir("dst");
+        File.WriteAllText(Path.Combine(src, "a.txt"), "A");
+        var sub = Directory.CreateDirectory(Path.Combine(src, "photos")).FullName;
+        File.WriteAllText(Path.Combine(sub, "p.jpg"), "P");
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [Path.Combine(src, "a.txt"), sub], dst));
+
+        Assert.Equal(2, result.Succeeded);
+        Assert.False(result.HasErrors);
+        Assert.Equal("A", Read(Path.Combine(dst, "a.txt")));
+        Assert.Equal("P", Read(Path.Combine(dst, "photos", "p.jpg")));
+        Assert.True(File.Exists(Path.Combine(src, "a.txt")));
+    }
+
+    [Fact]
+    public void Move_removes_the_source()
+    {
+        using var tmp = new TempDir();
+        var src = tmp.Dir("src");
+        var dst = tmp.Dir("dst");
+        File.WriteAllText(Path.Combine(src, "a.txt"), "A");
+        var folder = Directory.CreateDirectory(Path.Combine(src, "case")).FullName;
+        File.WriteAllText(Path.Combine(folder, "r.txt"), "R");
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Move, [Path.Combine(src, "a.txt"), folder], dst));
+
+        Assert.Equal(2, result.Succeeded);
+        Assert.False(File.Exists(Path.Combine(src, "a.txt")));
+        Assert.False(Directory.Exists(folder));
+        Assert.Equal("R", Read(Path.Combine(dst, "case", "r.txt")));
+    }
+
+    [Theory]
+    [InlineData(ConflictPolicy.KeepBoth, "new", "old", "a - 複本.txt")]
+    [InlineData(ConflictPolicy.Overwrite, "new", null, null)]
+    [InlineData(ConflictPolicy.Skip, "old", null, null)]
+    public void Conflicts_follow_the_policy(ConflictPolicy policy, string expectedInA, string? expectedOld, string? copyName)
+    {
+        using var tmp = new TempDir();
+        var src = tmp.Dir("src");
+        var dst = tmp.Dir("dst");
+        File.WriteAllText(Path.Combine(src, "a.txt"), "new");
+        File.WriteAllText(Path.Combine(dst, "a.txt"), "old");
+        var job = new TransferJob(TransferKind.Copy, [Path.Combine(src, "a.txt")], dst, policy);
+
+        Assert.Equal(1, FileTransferService.CountConflicts(job));
+        var result = new FileTransferService().Run(job);
+
+        if (policy == ConflictPolicy.KeepBoth)
+        {
+            Assert.Equal(expectedOld, Read(Path.Combine(dst, "a.txt")));
+            Assert.Equal(expectedInA, Read(Path.Combine(dst, copyName!)));
+        }
+        else
+        {
+            Assert.Equal(expectedInA, Read(Path.Combine(dst, "a.txt")));
+        }
+        Assert.Equal(policy == ConflictPolicy.Skip ? 1 : 0, result.Skipped);
+    }
+
+    [Fact]
+    public void Copying_into_the_same_folder_makes_a_copy()
+    {
+        using var tmp = new TempDir();
+        var file = tmp.File("報告.docx", 3);
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [file], tmp.Path));
+
+        Assert.Equal(1, result.Succeeded);
+        Assert.True(File.Exists(Path.Combine(tmp.Path, "報告 - 複本.docx")));
+        Assert.Equal(0, FileTransferService.CountConflicts(new TransferJob(TransferKind.Copy, [file], tmp.Path)));
+    }
+
+    [Fact]
+    public void A_folder_cannot_go_inside_itself()
+    {
+        using var tmp = new TempDir();
+        var folder = tmp.Dir("a");
+        var inner = Directory.CreateDirectory(Path.Combine(folder, "b")).FullName;
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [folder], inner));
+
+        Assert.Single(result.Errors);
+        Assert.False(Directory.Exists(Path.Combine(inner, "a")));
+    }
+
+    [Fact]
+    public void Missing_source_is_reported_and_others_continue()
+    {
+        using var tmp = new TempDir();
+        var dst = tmp.Dir("dst");
+        var ok = tmp.File("ok.txt");
+
+        var result = new FileTransferService().Run(new TransferJob(TransferKind.Copy, [Path.Combine(tmp.Path, "gone.txt"), ok], dst));
+
+        Assert.Equal(1, result.Succeeded);
+        Assert.Single(result.Errors);
+    }
+
+    [Fact]
+    public async Task Queue_runs_jobs_one_after_another()
+    {
+        using var tmp = new TempDir();
+        var dst = tmp.Dir("dst");
+        var files = Enumerable.Range(1, 3).Select(i => tmp.File($"f{i}.txt")).ToList();
+        var queue = new TransferQueue(new FileTransferService());
+
+        var results = await Task.WhenAll(files.Select(f => queue.RunAsync(new TransferJob(TransferKind.Copy, [f], dst))));
+
+        Assert.All(results, r => Assert.Equal(1, r.Succeeded));
+        Assert.Equal(0, queue.Pending);
+        Assert.Equal(3, Directory.GetFiles(dst).Length);
+    }
+}

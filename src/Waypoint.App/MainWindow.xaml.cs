@@ -8,6 +8,8 @@ namespace Waypoint.App;
 public sealed partial class MainWindow : Window
 {
     private readonly SessionStore _store = new(SessionStore.DefaultPath);
+    private readonly TransferQueue _queue = new(new FileTransferService());
+    private RenameJournal? _lastRename;
 
     public MainWindow()
     {
@@ -87,6 +89,8 @@ public sealed partial class MainWindow : Window
         right.PathChanged += (_, _) => UpdateHeader(context);
         left.SwitchPaneRequested += (_, _) => right.FocusList();
         right.SwitchPaneRequested += (_, _) => left.FocusList();
+        left.CommandRequested += (_, command) => OnPaneCommand(left, right, command);
+        right.CommandRequested += (_, command) => OnPaneCommand(right, left, command);
 
         left.Attach(model.Left);
         right.Attach(model.Right);
@@ -146,6 +150,192 @@ public sealed partial class MainWindow : Window
         args.Handled = true;
         if (Tabs.SelectedItem is TabViewItem item) CloseTab(item);
     }
+
+    private async void OnPaneCommand(FilePane source, FilePane target, PaneCommand command)
+    {
+        try
+        {
+            switch (command)
+            {
+                case PaneCommand.Copy:
+                    await TransferAsync(source, target, TransferKind.Copy);
+                    break;
+                case PaneCommand.Move:
+                    await TransferAsync(source, target, TransferKind.Move);
+                    break;
+                case PaneCommand.Rename:
+                    await RenameAsync(source, target);
+                    break;
+                case PaneCommand.Delete:
+                    await DeleteAsync(source, target);
+                    break;
+                case PaneCommand.UndoRename:
+                    await UndoRenameAsync();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            JobStatusText.Text = $"作業失敗：{ex.Message}";
+        }
+    }
+
+    private async Task TransferAsync(FilePane source, FilePane target, TransferKind kind)
+    {
+        var verb = kind == TransferKind.Copy ? "複製" : "移動";
+        var paths = source.SelectedPaths;
+        if (paths.Count == 0)
+        {
+            source.ShowStatus($"請先選取要{verb}的項目");
+            return;
+        }
+        if (kind == TransferKind.Move && PathUtils.AreSame(source.CurrentPath, target.CurrentPath))
+        {
+            source.ShowStatus("兩側是同一個資料夾");
+            return;
+        }
+
+        var destination = target.CurrentPath;
+        var job = new TransferJob(kind, paths, destination);
+        var conflicts = FileTransferService.CountConflicts(job);
+        if (conflicts > 0)
+        {
+            var policy = await AskConflictPolicyAsync(conflicts, DualPaneTab.DisplayName(destination));
+            if (policy is null) return;
+            job = job with { Policy = policy.Value };
+        }
+
+        var label = $"{verb} {paths.Count} 個項目到「{DualPaneTab.DisplayName(destination)}」";
+        JobStatusText.Text = _queue.Pending > 0 ? $"排隊中：{label}" : $"{label}…";
+        var progress = new Progress<TransferProgress>(p =>
+        {
+            if (p.CurrentItem is not null) JobStatusText.Text = $"{label}（{p.ItemsDone + 1}/{p.ItemsTotal}）：{p.CurrentItem}";
+        });
+
+        var result = await _queue.RunAsync(job, progress);
+
+        var summary = $"已{label}：成功 {result.Succeeded}";
+        if (result.Skipped > 0) summary += $"，略過 {result.Skipped}";
+        if (result.HasErrors) summary += $"，失敗 {result.Errors.Count}（{result.Errors[0]}）";
+        JobStatusText.Text = summary;
+
+        await source.RefreshAsync();
+        if (!PathUtils.AreSame(source.CurrentPath, target.CurrentPath)) await target.RefreshAsync();
+    }
+
+    private async Task<ConflictPolicy?> AskConflictPolicyAsync(int conflicts, string destinationName)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "目的地有同名項目",
+            Content = $"「{destinationName}」已經有 {conflicts} 個同名的項目，要怎麼處理？",
+            PrimaryButtonText = "保留兩者",
+            SecondaryButtonText = "覆蓋",
+            CloseButtonText = "略過同名項目",
+            DefaultButton = ContentDialogButton.Primary,
+        };
+        return (await dialog.ShowAsync()) switch
+        {
+            ContentDialogResult.Primary => ConflictPolicy.KeepBoth,
+            ContentDialogResult.Secondary => ConflictPolicy.Overwrite,
+            _ => ConflictPolicy.Skip,
+        };
+    }
+
+    private async Task RenameAsync(FilePane source, FilePane other)
+    {
+        var selected = source.SelectedPaths;
+        var paths = selected.Count > 0 ? selected : source.VisiblePaths;
+        if (paths.Count == 0)
+        {
+            source.ShowStatus("這個資料夾沒有可以改名的項目");
+            return;
+        }
+
+        var panel = new BatchRenamePanel();
+        panel.Load(paths, selected.Count > 0
+            ? $"套用到已選取的 {paths.Count} 個項目"
+            : $"未選取項目，將套用到目前清單中的全部 {paths.Count} 個項目");
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = "批次改名",
+            Content = panel,
+            PrimaryButtonText = "套用",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = false,
+        };
+        panel.PlanChanged += (_, _) => dialog.IsPrimaryButtonEnabled = panel.Plan.CanApply;
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || !panel.Plan.CanApply) return;
+
+        var plan = panel.Plan;
+        try
+        {
+            _lastRename = await Task.Run(() => BatchRenamer.Apply(plan));
+            UndoRenameButton.Visibility = Visibility.Visible;
+            JobStatusText.Text = $"已改名 {_lastRename.Applied.Count} 個項目";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            JobStatusText.Text = $"改名失敗，已全部還原：{ex.Message}";
+        }
+
+        await source.RefreshAsync();
+        if (!PathUtils.AreSame(source.CurrentPath, other.CurrentPath)) await other.RefreshAsync();
+    }
+
+    private async Task UndoRenameAsync()
+    {
+        var journal = _lastRename;
+        if (journal is null)
+        {
+            JobStatusText.Text = "沒有可以復原的改名";
+            return;
+        }
+
+        try
+        {
+            await Task.Run(() => BatchRenamer.Undo(journal));
+            _lastRename = null;
+            UndoRenameButton.Visibility = Visibility.Collapsed;
+            JobStatusText.Text = $"已復原 {journal.Applied.Count} 個項目的名稱";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            JobStatusText.Text = $"復原失敗：{ex.Message}";
+        }
+
+        if (CurrentTab is { } tab)
+        {
+            await tab.Left.RefreshAsync();
+            await tab.Right.RefreshAsync();
+        }
+    }
+
+    private async Task DeleteAsync(FilePane source, FilePane other)
+    {
+        var paths = source.SelectedPaths;
+        if (paths.Count == 0)
+        {
+            source.ShowStatus("請先選取要刪除的項目");
+            return;
+        }
+
+        JobStatusText.Text = $"正在把 {paths.Count} 個項目移到資源回收筒…";
+        var errors = await Task.Run(() => RecycleBin.Send(paths));
+        JobStatusText.Text = errors.Count == 0
+            ? $"已把 {paths.Count} 個項目移到資源回收筒"
+            : $"有 {errors.Count} 個項目無法刪除（{errors[0]}）";
+
+        await source.RefreshAsync();
+        if (!PathUtils.AreSame(source.CurrentPath, other.CurrentPath)) await other.RefreshAsync();
+    }
+
+    private async void OnUndoRenameClick(object sender, RoutedEventArgs e) => await UndoRenameAsync();
 
     private sealed record TabContext(DualPaneTab Model, FilePane Left, FilePane Right, TabViewItem Item)
     {
