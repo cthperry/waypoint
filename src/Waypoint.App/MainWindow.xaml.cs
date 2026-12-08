@@ -28,7 +28,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private TabContext? Current => (Tabs.SelectedItem as TabViewItem)?.Tag as TabContext;
+    private TabContext? CurrentTab => (Tabs.SelectedItem as TabViewItem)?.Tag as TabContext;
 
     private void RestoreSession()
     {
@@ -112,7 +112,7 @@ public sealed partial class MainWindow : Window
 
     private void NewTabFromCurrent()
     {
-        var current = Current;
+        var current = CurrentTab;
         AddTab(current is null
             ? new DualPaneTab(Home, DefaultRight)
             : new DualPaneTab(current.Model.Active.CurrentPath, current.Model.Inactive.CurrentPath));
@@ -130,7 +130,7 @@ public sealed partial class MainWindow : Window
 
     private void OnTabSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var current = Current;
+        var current = CurrentTab;
         if (current is null) return;
         DispatcherQueue.TryEnqueue(() => current.ActivePane.FocusList());
     }
