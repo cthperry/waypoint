@@ -1,148 +1,154 @@
-using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Waypoint.Core;
-using Windows.System;
 
 namespace Waypoint.App;
 
 public sealed partial class MainWindow : Window
 {
-    private readonly DirectoryListingService _listing = new();
-    private readonly PaneNavigator _nav;
-    private IReadOnlyList<FileEntry> _entries = Array.Empty<FileEntry>();
-    private CancellationTokenSource? _loadCts;
+    private readonly SessionStore _store = new(SessionStore.DefaultPath);
 
     public MainWindow()
     {
         InitializeComponent();
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1200, 760));
-        _nav = new PaneNavigator(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-        _ = LoadAsync();
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(1400, 820));
+        RestoreSession();
+        Closed += (_, _) => SaveSession();
     }
 
-    private async Task LoadAsync()
+    private static string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    private static string DefaultRight
     {
-        _loadCts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _loadCts = cts;
-
-        var path = _nav.CurrentPath;
-        PathBox.Text = path;
-        BackButton.IsEnabled = _nav.CanGoBack;
-        ForwardButton.IsEnabled = _nav.CanGoForward;
-        UpButton.IsEnabled = _nav.CanGoUp;
-        StatusText.Text = "讀取中…";
-
-        try
+        get
         {
-            var entries = await _listing.ListAsync(path, showHidden: false, cts.Token);
-            if (cts.IsCancellationRequested) return;
-            _entries = entries;
-            ApplyFilter();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
-        {
-            _entries = Array.Empty<FileEntry>();
-            FileList.ItemsSource = null;
-            StatusText.Text = $"無法讀取這個資料夾：{ex.Message}";
+            var downloads = Path.Combine(Home, "Downloads");
+            return Directory.Exists(downloads) ? downloads : Home;
         }
     }
 
-    private void ApplyFilter()
-    {
-        var shown = EntryFilter.Apply(_entries, FilterBox.Text).Select(e => new FileItem(e)).ToList();
-        FileList.ItemsSource = shown;
-        StatusText.Text = string.IsNullOrWhiteSpace(FilterBox.Text)
-            ? $"{shown.Count} 個項目"
-            : $"{shown.Count} / {_entries.Count} 個項目符合篩選";
-    }
+    private TabContext? CurrentTab => (Tabs.SelectedItem as TabViewItem)?.Tag as TabContext;
 
-    private void Navigate(string path)
+    private void RestoreSession()
     {
-        if (_nav.NavigateTo(path)) AfterNavigation();
-    }
-
-    private void AfterNavigation()
-    {
-        FilterBox.Text = string.Empty;
-        _ = LoadAsync();
-    }
-
-    private void Open(FileItem item)
-    {
-        if (item.Entry.IsDirectory)
+        var session = _store.Load();
+        if (session is null)
         {
-            Navigate(item.Entry.FullPath);
+            AddTab(new DualPaneTab(Home, DefaultRight));
             return;
         }
 
+        foreach (var snapshot in session.Tabs)
+        {
+            AddTab(DualPaneTab.FromSnapshot(snapshot, Home), select: false);
+        }
+        Tabs.SelectedIndex = session.SelectedIndex;
+    }
+
+    private void SaveSession()
+    {
+        var tabs = Tabs.TabItems.OfType<TabViewItem>()
+            .Select(item => ((TabContext)item.Tag).Model.ToSnapshot())
+            .ToList();
         try
         {
-            Process.Start(new ProcessStartInfo(item.Entry.FullPath) { UseShellExecute = true });
+            _store.Save(new SessionSnapshot(tabs, Math.Max(0, Tabs.SelectedIndex)));
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            StatusText.Text = $"無法開啟「{item.Name}」：{ex.Message}";
+            // 儲存失敗不影響關閉程式；下次啟動改用預設分頁。
         }
     }
 
-    private void OnBack(object sender, RoutedEventArgs e)
+    private void AddTab(DualPaneTab model, bool select = true)
     {
-        if (_nav.GoBack()) AfterNavigation();
-    }
+        var left = new FilePane();
+        var right = new FilePane();
+        Grid.SetColumn(right, 1);
 
-    private void OnForward(object sender, RoutedEventArgs e)
-    {
-        if (_nav.GoForward()) AfterNavigation();
-    }
+        var layout = new Grid { ColumnSpacing = 8, Padding = new Thickness(8) };
+        layout.ColumnDefinitions.Add(new ColumnDefinition());
+        layout.ColumnDefinitions.Add(new ColumnDefinition());
+        layout.Children.Add(left);
+        layout.Children.Add(right);
 
-    private void OnUp(object sender, RoutedEventArgs e)
-    {
-        if (_nav.GoUp()) AfterNavigation();
-    }
-
-    private void OnRefresh(object sender, RoutedEventArgs e) => _ = LoadAsync();
-
-    private void OnFilterChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
-
-    private void OnPathKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key != VirtualKey.Enter) return;
-        e.Handled = true;
-        var text = Environment.ExpandEnvironmentVariables(PathBox.Text.Trim().Trim('"'));
-        if (Directory.Exists(text))
+        var item = new TabViewItem
         {
-            Navigate(text);
-            FileList.Focus(FocusState.Keyboard);
-        }
-        else
-        {
-            StatusText.Text = $"找不到資料夾：{text}";
-        }
+            Content = layout,
+            IconSource = new FontIconSource { Glyph = "" },
+        };
+        var context = new TabContext(model, left, right, item);
+        item.Tag = context;
+
+        left.Activated += (_, _) => SetActive(context, PaneSide.Left);
+        right.Activated += (_, _) => SetActive(context, PaneSide.Right);
+        left.PathChanged += (_, _) => UpdateHeader(context);
+        right.PathChanged += (_, _) => UpdateHeader(context);
+        left.SwitchPaneRequested += (_, _) => right.FocusList();
+        right.SwitchPaneRequested += (_, _) => left.FocusList();
+
+        left.Attach(model.Left);
+        right.Attach(model.Right);
+        SetActive(context, model.ActiveSide);
+
+        Tabs.TabItems.Add(item);
+        if (select) Tabs.SelectedItem = item;
     }
 
-    private void OnListDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    private static void SetActive(TabContext context, PaneSide side)
     {
-        var item = (e.OriginalSource as FrameworkElement)?.DataContext as FileItem ?? FileList.SelectedItem as FileItem;
-        if (item is not null) Open(item);
+        context.Model.ActiveSide = side;
+        context.Left.IsActive = side == PaneSide.Left;
+        context.Right.IsActive = side == PaneSide.Right;
+        UpdateHeader(context);
     }
 
-    private void OnListKeyDown(object sender, KeyRoutedEventArgs e)
+    private static void UpdateHeader(TabContext context)
     {
-        if (e.Key == VirtualKey.Enter && FileList.SelectedItem is FileItem item)
-        {
-            e.Handled = true;
-            Open(item);
-        }
-        else if (e.Key == VirtualKey.Back)
-        {
-            e.Handled = true;
-            if (_nav.GoUp()) AfterNavigation();
-        }
+        context.Item.Header = context.Model.Title;
+        ToolTipService.SetToolTip(context.Item, context.Model.Active.CurrentPath);
+    }
+
+    private void NewTabFromCurrent()
+    {
+        var current = CurrentTab;
+        AddTab(current is null
+            ? new DualPaneTab(Home, DefaultRight)
+            : new DualPaneTab(current.Model.Active.CurrentPath, current.Model.Inactive.CurrentPath));
+    }
+
+    private void CloseTab(TabViewItem item)
+    {
+        if (Tabs.TabItems.Count <= 1) return;
+        Tabs.TabItems.Remove(item);
+    }
+
+    private void OnAddTabClick(TabView sender, object args) => NewTabFromCurrent();
+
+    private void OnTabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args) => CloseTab(args.Tab);
+
+    private void OnTabSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        var current = CurrentTab;
+        if (current is null) return;
+        DispatcherQueue.TryEnqueue(() => current.ActivePane.FocusList());
+    }
+
+    private void OnNewTabAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        NewTabFromCurrent();
+    }
+
+    private void OnCloseTabAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        if (Tabs.SelectedItem is TabViewItem item) CloseTab(item);
+    }
+
+    private sealed record TabContext(DualPaneTab Model, FilePane Left, FilePane Right, TabViewItem Item)
+    {
+        public FilePane ActivePane => Model.ActiveSide == PaneSide.Left ? Left : Right;
     }
 }
