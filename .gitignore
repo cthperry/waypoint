@@ -1,7 +1,5 @@
-bin/
-obj/
-.vs/
-*.user
-*.suo
-TestResults/
-AppPackages/
+target/
+node_modules/
+dist/
+src-tauri/gen/
+*.log

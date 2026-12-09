@@ -11,19 +11,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-node@v4
         with:
-          dotnet-version: 10.0.x
+          node-version: 22
+          cache: npm
 
-      - name: Test core library
-        run: dotnet test tests/Waypoint.Core.Tests/Waypoint.Core.Tests.csproj -c Release
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Build app (x64)
-        run: dotnet build src/Waypoint.App/Waypoint.App.csproj -c Release -r win-x64 -p:Platform=x64
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Upload app
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Frontend tests
+        run: npm test
+
+      - name: Core tests
+        run: cargo test -p perry-core
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build app and installer
+        run: npx tauri build
+
+      - name: Upload portable exe
         uses: actions/upload-artifact@v4
         with:
-          name: Waypoint-win-x64
-          path: src/Waypoint.App/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/
+          name: perry-file-manager-portable
+          path: target/release/perry-file-manager.exe
+          if-no-files-found: error
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: perry-file-manager-setup
+          path: target/release/bundle/nsis/*.exe
           if-no-files-found: error

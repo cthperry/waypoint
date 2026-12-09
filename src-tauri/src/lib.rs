@@ -1,0 +1,169 @@
+//! 介面與核心之間的指令。所有檔案系統工作都在背景執行緒做，畫面不會卡住。
+
+use perry_core::{listing, paths, rename, session, transfer};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+type CmdResult<T> = Result<T, String>;
+
+#[derive(Default)]
+struct Transfers {
+    /// 一次只跑一個複製／移動作業，其他的排隊。
+    queue: Mutex<()>,
+    cancel: Arc<AtomicBool>,
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())
+}
+
+fn session_store(app: &AppHandle) -> CmdResult<session::SessionStore> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    Ok(session::SessionStore::new(dir.join("session.json")))
+}
+
+fn home() -> PathBuf {
+    paths::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DefaultPaths {
+    home: String,
+    downloads: String,
+}
+
+#[tauri::command]
+fn default_paths() -> DefaultPaths {
+    let home = home();
+    let downloads = home.join("Downloads");
+    DefaultPaths {
+        downloads: paths::to_string(if downloads.is_dir() { &downloads } else { &home }),
+        home: paths::to_string(&home),
+    }
+}
+
+/// 列出資料夾。輸入可以含 %VAR%、~ 或引號。
+#[tauri::command]
+async fn list_dir(path: String, show_hidden: bool) -> CmdResult<listing::Listing> {
+    blocking(move || listing::list(&paths::expand_input(&path), show_hidden).map_err(|e| e.to_string())).await?
+}
+
+#[tauri::command]
+fn load_session(app: AppHandle) -> CmdResult<Option<session::SessionSnapshot>> {
+    let fallback = paths::to_string(&home());
+    Ok(session_store(&app)?.load().map(|s| s.sanitized(&fallback)))
+}
+
+#[tauri::command]
+fn save_session(app: AppHandle, snapshot: session::SessionSnapshot) -> CmdResult<()> {
+    session_store(&app)?.save(&snapshot).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn count_conflicts(job: transfer::Job) -> CmdResult<usize> {
+    blocking(move || transfer::count_conflicts(&job)).await
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferEvent {
+    id: u64,
+    progress: transfer::Progress,
+}
+
+#[tauri::command]
+async fn run_transfer(app: AppHandle, state: State<'_, Arc<Transfers>>, id: u64, job: transfer::Job) -> CmdResult<transfer::Outcome> {
+    let transfers = state.inner().clone();
+    blocking(move || {
+        let _turn = transfers.queue.lock().unwrap_or_else(|e| e.into_inner());
+        transfers.cancel.store(false, Ordering::Relaxed);
+        transfer::run(
+            &job,
+            |progress| {
+                let _ = app.emit("transfer-progress", TransferEvent { id, progress });
+            },
+            &transfers.cancel,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel_transfers(state: State<'_, Arc<Transfers>>) {
+    state.cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+async fn plan_rename(sources: Vec<String>, rules: rename::Rules) -> CmdResult<rename::Plan> {
+    blocking(move || rename::plan(&sources, &rules)).await
+}
+
+/// 依規則重新計算再套用，不信任介面端傳回的計畫。
+#[tauri::command]
+async fn apply_rename(sources: Vec<String>, rules: rename::Rules) -> CmdResult<rename::Journal> {
+    blocking(move || rename::apply(&rename::plan(&sources, &rules)).map_err(|e| e.to_string())).await?
+}
+
+#[tauri::command]
+async fn undo_rename(journal: rename::Journal) -> CmdResult<()> {
+    blocking(move || rename::undo(&journal).map_err(|e| e.to_string())).await?
+}
+
+/// 移到資源回收筒；回傳無法刪除的項目與原因。
+#[tauri::command]
+async fn delete_to_trash(paths: Vec<String>) -> CmdResult<Vec<String>> {
+    blocking(move || {
+        if trash::delete_all(&paths).is_ok() {
+            return Vec::new();
+        }
+        paths
+            .iter()
+            .filter(|p| Path::new(p).exists())
+            .filter_map(|p| trash::delete(p).err().map(|e| format!("{}：{e}", display(p))))
+            .collect()
+    })
+    .await
+}
+
+fn display(path: &str) -> String {
+    paths::display_name(Path::new(path))
+}
+
+#[tauri::command]
+fn open_item(app: AppHandle, path: String) -> CmdResult<()> {
+    app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reveal_item(app: AppHandle, path: String) -> CmdResult<()> {
+    app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(Arc::new(Transfers::default()))
+        .invoke_handler(tauri::generate_handler![
+            default_paths,
+            list_dir,
+            load_session,
+            save_session,
+            count_conflicts,
+            run_transfer,
+            cancel_transfers,
+            plan_rename,
+            apply_rename,
+            undo_rename,
+            delete_to_trash,
+            open_item,
+            reveal_item,
+        ])
+        .run(tauri::generate_context!())
+        .expect("無法啟動 Perry檔案總管");
+}
