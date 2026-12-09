@@ -325,6 +325,42 @@ appTest("Ctrl+E 搜尋：輸入關鍵字、Enter 跳到所在資料夾並選取�
   await panel.waitFor({ state: "detached" });
 });
 
+appTest("切換磁碟：按鈕、Alt+F1、字母鍵跳轉、記住各磁碟最後的資料夾", async (page) => {
+  const pane = left(page);
+  await openFolder(page, pane, "Documents");
+  const button = pane.locator(".drive-button");
+  assert.equal((await button.textContent()).trim(), "C: ▾");
+  await button.click();
+  const menu = page.locator(".drive-menu");
+  await menu.waitFor();
+  assert.deepEqual(await menu.locator(".drive-letter").allTextContents(), ["C:", "D:"]);
+  assert.match(await menu.locator(".drive-item").first().textContent(), /系統.*120 GB 可用，共 500 GB/);
+  await page.keyboard.press("d");
+  await menu.waitFor({ state: "detached" });
+  await expectPath(pane, "D:\\");
+  assert.equal((await button.textContent()).trim(), "D: ▾");
+
+  // 回到 C: 時回到剛才的資料夾，而且鍵盤操作仍在清單上
+  await pane.locator(".row").first().click();
+  await page.keyboard.press("Alt+F1");
+  await menu.waitFor();
+  await menu.locator(".drive-item", { hasText: "C:" }).click();
+  await expectPath(pane, `${HOME}\\Documents`);
+  await page.keyboard.press("Home");
+  assert.equal(await cursorName(pane), "Reports");
+
+  // 再選一次目前的磁碟就回根目錄；Esc 關閉不影響選取
+  await page.keyboard.press("Alt+F1");
+  await menu.waitFor();
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "detached" });
+  await page.keyboard.press("Alt+F1");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  await expectPath(pane, "C:\\");
+});
+
 appTest("Tab 切換左右窗格，鍵盤操作跟著換邊", async (page) => {
   await page.keyboard.press("Tab");
   assert.match(await right(page).getAttribute("class"), /active/);

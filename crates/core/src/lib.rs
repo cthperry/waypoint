@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod compare;
+pub mod drives;
 pub mod hash;
 pub mod listing;
 pub mod natural;

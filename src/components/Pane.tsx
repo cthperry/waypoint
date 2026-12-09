@@ -7,6 +7,7 @@ import { createNav, goBack, goForward, samePath, visit, type NavState } from "..
 import { isArchiveName } from "../lib/preview";
 import { previewApi } from "../previewApi";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { DriveMenu, driveName } from "./DriveMenu";
 import { PreviewOverlay } from "./PreviewOverlay";
 
 export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename" | "extract" | "hash";
@@ -70,6 +71,8 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const [scrollTop, setScrollTop] = useState(0);
   const [viewHeight, setViewHeight] = useState(400);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [driveMenu, setDriveMenu] = useState<{ x: number; y: number } | null>(null);
+  const driveButtonRef = useRef<HTMLButtonElement>(null);
   const [previewing, setPreviewing] = useState(false);
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -175,6 +178,36 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
 
   /** 點工具列或麵包屑後把焦點還給清單，鍵盤才能繼續操作。 */
   const focusList = () => listRef.current?.focus();
+
+  // 每個磁碟記住這個窗格最後停留的資料夾，切回該磁碟時回到那裡（同磁碟再選一次則回根目錄）。
+  const lastByDrive = useRef(new Map<string, string>());
+  useEffect(() => {
+    const root = listing?.crumbs[0]?.path;
+    if (root && listing && !listing.archive) lastByDrive.current.set(root.toLowerCase(), listing.path);
+  }, [listing]);
+
+  const openDriveMenu = () => {
+    const r = driveButtonRef.current?.getBoundingClientRect();
+    setDriveMenu(r ? { x: r.left, y: r.bottom + 2 } : { x: 40, y: 80 });
+  };
+  const closeDriveMenu = useCallback(() => {
+    setDriveMenu(null);
+    listRef.current?.focus();
+  }, []);
+  const pickDrive = useCallback(
+    (root: string) => {
+      setDriveMenu(null);
+      const here = listing?.crumbs[0]?.path;
+      const remembered = lastByDrive.current.get(root.toLowerCase());
+      const target = here && here.toLowerCase() === root.toLowerCase() ? root : (remembered ?? root);
+      void navigate(target).then(async (ok) => {
+        // 記住的資料夾可能已經不在了，退回根目錄
+        if (!ok && target !== root) await navigate(root);
+        listRef.current?.focus();
+      });
+    },
+    [navigate, listing],
+  );
 
   const back = () => {
     const prev = goBack(nav);
@@ -302,6 +335,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       e.stopPropagation();
     };
 
+    if (e.altKey && (key === "F1" || key === "F2")) return handled(), openDriveMenu();
     if (e.altKey && key === "ArrowLeft") return handled(), back();
     if (e.altKey && key === "ArrowRight") return handled(), forward();
     if (e.altKey && key === "ArrowUp") return handled(), up();
@@ -462,6 +496,8 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         ? `符合 ${entries.length} 個，共 ${total} 個項目`
         : `${total} 個項目`);
 
+  const currentRoot = listing?.crumbs[0]?.path;
+
   return (
     <section className={`pane${active ? " active" : ""}`} onMouseDown={onActivate}>
       <div className="pane-toolbar">
@@ -476,6 +512,14 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         </button>
         <button title="重新整理（Ctrl+R）" onClick={() => (void refresh(), focusList())}>
           ⟳
+        </button>
+        <button
+          ref={driveButtonRef}
+          className="drive-button"
+          title="切換磁碟（Alt+F1）"
+          onClick={() => (driveMenu ? setDriveMenu(null) : openDriveMenu())}
+        >
+          {currentRoot ? driveName(currentRoot) : "磁碟"} ▾
         </button>
         {editingPath ? (
           <input
@@ -597,6 +641,15 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
 
       <div className={`pane-status${status ? " notice" : ""}`}>{summary}</div>
 
+      {driveMenu && (
+        <DriveMenu
+          x={driveMenu.x}
+          y={driveMenu.y}
+          current={listing?.path}
+          onPick={pickDrive}
+          onClose={closeDriveMenu}
+        />
+      )}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />}
       {previewing && entries[cursor] && (
         <PreviewOverlay

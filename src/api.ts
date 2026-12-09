@@ -106,7 +106,16 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
+export interface Drive {
+  path: string;
+  label: string;
+  kind: "fixed" | "removable" | "network" | "cdrom" | "ram" | "other";
+  total: number | null;
+  free: number | null;
+}
+
 export const api = {
+  listDrives: () => call<Drive[]>("list_drives"),
   defaultPaths: () => call<{ home: string; downloads: string }>("default_paths"),
   listDir: (path: string, showHidden: boolean) => call<Listing>("list_dir", { path, showHidden }),
   loadSession: () => call<SessionSnapshot | null>("load_session"),
