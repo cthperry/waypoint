@@ -1,8 +1,9 @@
 //! 介面與核心之間的指令。所有檔案系統工作都在背景執行緒做，畫面不會卡住。
 
 mod compare_cmd;
+mod preview_cmd;
 
-use perry_core::{listing, paths, rename, session, transfer};
+use perry_core::{archive, listing, paths, rename, session, transfer};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,7 +69,11 @@ fn save_session(app: AppHandle, snapshot: session::SessionSnapshot) -> CmdResult
 
 #[tauri::command]
 async fn count_conflicts(job: transfer::Job) -> CmdResult<usize> {
-    blocking(move || transfer::count_conflicts(&job)).await
+    blocking(move || match archive::classify(&job)? {
+        true => Ok(archive::count_conflicts(&job)),
+        false => Ok(transfer::count_conflicts(&job)),
+    })
+    .await?
 }
 
 #[derive(Clone, Serialize)]
@@ -84,15 +89,16 @@ async fn run_transfer(app: AppHandle, state: State<'_, Arc<Transfers>>, id: u64,
     blocking(move || {
         let _turn = transfers.queue.lock().unwrap_or_else(|e| e.into_inner());
         transfers.cancel.store(false, Ordering::Relaxed);
-        transfer::run(
-            &job,
-            |progress| {
-                let _ = app.emit("transfer-progress", TransferEvent { id, progress });
-            },
-            &transfers.cancel,
-        )
+        let report = |progress| {
+            let _ = app.emit("transfer-progress", TransferEvent { id, progress });
+        };
+        // 來源在壓縮檔內時改成解壓縮；放進壓縮檔或從壓縮檔移出則拒絕。
+        match archive::classify(&job)? {
+            true => Ok(archive::run(&job, report, &transfers.cancel)),
+            false => Ok(transfer::run(&job, report, &transfers.cancel)),
+        }
     })
-    .await
+    .await?
 }
 
 #[tauri::command]
@@ -108,6 +114,7 @@ async fn plan_rename(sources: Vec<String>, rules: rename::Rules) -> CmdResult<re
 /// 依規則重新計算再套用，不信任介面端傳回的計畫。
 #[tauri::command]
 async fn apply_rename(sources: Vec<String>, rules: rename::Rules) -> CmdResult<rename::Journal> {
+    preview_cmd::reject_inside_archive(&sources)?;
     blocking(move || rename::apply(&rename::plan(&sources, &rules)).map_err(|e| e.to_string())).await?
 }
 
@@ -119,6 +126,7 @@ async fn undo_rename(journal: rename::Journal) -> CmdResult<()> {
 /// 移到資源回收筒；回傳無法刪除的項目與原因。
 #[tauri::command]
 async fn delete_to_trash(paths: Vec<String>) -> CmdResult<Vec<String>> {
+    preview_cmd::reject_inside_archive(&paths)?;
     blocking(move || {
         if trash::delete_all(&paths).is_ok() {
             return Vec::new();
@@ -166,6 +174,9 @@ pub fn run() {
             delete_to_trash,
             open_item,
             reveal_item,
+            preview_cmd::preview_item,
+            preview_cmd::open_archive_entry,
+            preview_cmd::extract_archive,
             compare_cmd::compare_folders,
             compare_cmd::hash_files,
             compare_cmd::cancel_task,

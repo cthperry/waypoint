@@ -31,8 +31,13 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
       if (e instanceof MouseEvent && ref.current?.contains(e.target as Node)) return;
       onClose();
     };
+    // Esc 只關閉選單，不再傳給清單（否則會順便取消選取）。
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener("mousedown", close, true);
     window.addEventListener("blur", close);
@@ -47,7 +52,8 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
   }, [onClose]);
 
   return (
-    <div ref={ref} className="context-menu" style={pos} role="menu">
+    // 按下選單時不搶走焦點，選單關閉後鍵盤操作仍留在原本的清單。
+    <div ref={ref} className="context-menu" style={pos} role="menu" onMouseDown={(e) => e.preventDefault()}>
       {items.map((item, i) =>
         item.separator ? (
           <div key={i} className="menu-separator" />

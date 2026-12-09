@@ -12,6 +12,8 @@ import { CompareBar } from "./components/CompareBar";
 import { ConflictDialog } from "./components/ConflictDialog";
 import { HashDialog } from "./components/HashDialog";
 import { Pane, type PaneCommand, type PaneHandle } from "./components/Pane";
+import { PreviewPanel } from "./components/PreviewPanel";
+import { extractToOther } from "./components/archiveActions";
 import { RenameDialog } from "./components/RenameDialog";
 import { ToolsStatus } from "./components/ToolsStatus";
 import { useDualPaneTools } from "./components/useDualPaneTools";
@@ -51,6 +53,10 @@ export function App() {
   const transferSeq = useRef(0);
   const activeTransfer = useRef<{ id: number; label: string } | null>(null);
   const defaults = useRef({ home: "C:\\", downloads: "C:\\" });
+  // 側邊預覽窗格（Ctrl+P）：記住每個窗格游標所在的項目，顯示作用中窗格的那一個。
+  const [previewPanel, setPreviewPanel] = useState(false);
+  const [panelPath, setPanelPath] = useState<string | null>(null);
+  const cursors = useRef(new Map<string, string | null>());
 
   // 啟動：還原上次的分頁，沒有就開一個家目錄 + 下載的分頁。
   useEffect(() => {
@@ -103,30 +109,37 @@ export function App() {
   const paneById = useCallback((id: number, side: Side) => panes.current.get(`${id}:${side}`), []);
   const tools = useDualPaneTools(tab, paneById, setJob);
 
+  useEffect(() => {
+    if (previewPanel && tab) setPanelPath(cursors.current.get(paneKey(tab, tab.active)) ?? null);
+  }, [previewPanel, tab?.id, tab?.active]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const onCursorChange = (t: Tab, side: Side, path: string | null) => {
+    cursors.current.set(paneKey(t, side), path);
+    if (previewPanel && t.id === tab?.id && t.active === side) setPanelPath(path);
+  };
+
   const updateTab = useCallback((id: number, patch: Partial<Tab>) => {
     setTabs((ts) => ts?.map((t) => (t.id === id ? { ...t, ...patch } : t)) ?? ts);
   }, []);
 
+  // 不在 setTabs 的更新函式裡呼叫 setSelected：開發模式（StrictMode）會把更新函式執行兩次，
+  // 關閉目前分頁之前的分頁時選取位置會被減兩次。
   const addTab = useCallback(() => {
-    setTabs((ts) => {
-      if (!ts) return ts;
-      const base = ts[selected];
-      const created = base ? newTab(base.left, base.right, base.active) : newTab(defaults.current.home, defaults.current.downloads);
-      setSelected(ts.length);
-      return [...ts, created];
-    });
-  }, [selected]);
+    if (!tabs) return;
+    const base = tabs[selected];
+    const created = base ? newTab(base.left, base.right, base.active) : newTab(defaults.current.home, defaults.current.downloads);
+    setTabs([...tabs, created]);
+    setSelected(tabs.length);
+  }, [tabs, selected]);
 
   const closeTab = useCallback(
     (index: number) => {
-      setTabs((ts) => {
-        if (!ts || ts.length <= 1) return ts;
-        const next = ts.filter((_, i) => i !== index);
-        setSelected((s) => (index < s || s >= next.length ? Math.max(0, s - 1) : s));
-        return next;
-      });
+      if (!tabs || tabs.length <= 1) return;
+      const next = tabs.filter((_, i) => i !== index);
+      setTabs(next);
+      setSelected(index < selected || selected >= next.length ? Math.max(0, selected - 1) : selected);
     },
-    [],
+    [tabs, selected],
   );
 
   /** 重新整理所有正在顯示這些資料夾的窗格（含其他分頁）。 */
@@ -177,6 +190,8 @@ export function App() {
       const conflicts = await api.countConflicts({ kind, sources, destination, policy });
       if (conflicts > 0) {
         const chosen = await askConflict(conflicts, folderName(destination));
+        // 對話框關閉後焦點回到來源清單，鍵盤才能繼續操作。
+        source.focus();
         if (!chosen) return;
         policy = chosen;
       }
@@ -286,6 +301,8 @@ export function App() {
         return openRename(source, target);
       case "undoRename":
         return void undoRename();
+      case "extract":
+        return void extractToOther(source, target, setJob);
       case "hash": {
         const paths = source.selectedPaths();
         if (paths.length > 0) setModal({ kind: "hash", paths, source });
@@ -313,6 +330,9 @@ export function App() {
       } else if (e.ctrlKey && key === "tab") {
         e.preventDefault();
         if (tabs) setSelected((s) => (s + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length);
+      } else if (e.ctrlKey && key === "p") {
+        e.preventDefault();
+        setPreviewPanel((v) => !v);
       } else if (e.key === "F5" || e.key === "F3" || e.key === "F7" || (e.ctrlKey && ["r", "f", "p", "g", "j", "u"].includes(key))) {
         e.preventDefault();
       }
@@ -365,7 +385,7 @@ export function App() {
         </button>
       </header>
 
-      <main className="workspace">
+      <main className={`workspace${previewPanel ? " with-preview" : ""}`}>
         {tabs.map((t, i) => (
           <div key={t.id} className="dual" style={{ display: i === selected ? "grid" : "none" }}>
             {(["left", "right"] as Side[]).map((side) => (
@@ -389,10 +409,12 @@ export function App() {
                   pane(t, other(side))?.focus();
                 }}
                 onCommand={(command) => onCommand(t, side, command)}
+                onCursorChange={(path) => onCursorChange(t, side, path)}
               />
             ))}
           </div>
         ))}
+        {previewPanel && <PreviewPanel path={panelPath} onClose={() => setPreviewPanel(false)} />}
       </main>
 
       <CompareBar
@@ -416,6 +438,9 @@ export function App() {
             復原改名
           </button>
         )}
+        <button onClick={() => setPreviewPanel((v) => !v)} title="顯示或隱藏預覽窗格（Ctrl+P）">
+          {previewPanel ? "隱藏預覽" : "預覽窗格"}
+        </button>
         <ToolsStatus
           comparing={tools.comparing}
           onToggleCompare={tools.toggleCompare}
@@ -424,7 +449,7 @@ export function App() {
           verifyCopies={tools.verifyCopies}
           onToggleVerify={tools.setVerifyCopies}
         />
-        <span className="hints">F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格・Ctrl+T 新分頁</span>
+        <span className="hints">Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格</span>
       </footer>
 
       {modal?.kind === "conflict" && (

@@ -21,6 +21,8 @@ export interface Listing {
   parent: string | null;
   crumbs: Crumb[];
   entries: FileEntry[];
+  /** 位於壓縮檔內時為壓縮檔路徑（唯讀）。 */
+  archive?: string | null;
 }
 
 export type Side = "left" | "right";
