@@ -9,6 +9,7 @@ description = "Perry檔案總管的核心邏輯：列舉、排序、複製移動
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
+sha2 = "0.11"
 dunce = "1"
 uuid = { version = "1", features = ["v4"] }
 

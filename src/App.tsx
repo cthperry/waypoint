@@ -8,9 +8,13 @@ import {
   type Side,
   type TransferKind,
 } from "./api";
+import { CompareBar } from "./components/CompareBar";
 import { ConflictDialog } from "./components/ConflictDialog";
+import { HashDialog } from "./components/HashDialog";
 import { Pane, type PaneCommand, type PaneHandle } from "./components/Pane";
 import { RenameDialog } from "./components/RenameDialog";
+import { ToolsStatus } from "./components/ToolsStatus";
+import { useDualPaneTools } from "./components/useDualPaneTools";
 import { samePath } from "./lib/navigator";
 
 interface Tab {
@@ -33,6 +37,7 @@ function folderName(path: string) {
 type Modal =
   | { kind: "conflict"; conflicts: number; destination: string; resolve: (p: ConflictPolicy | null) => void }
   | { kind: "rename"; sources: string[]; scope: string; source: PaneHandle; target: PaneHandle }
+  | { kind: "hash"; paths: string[]; source: PaneHandle }
   | null;
 
 export function App() {
@@ -95,6 +100,8 @@ export function App() {
   const tab = tabs?.[selected];
   const paneKey = (t: Tab, side: Side) => `${t.id}:${side}`;
   const pane = (t: Tab, side: Side) => panes.current.get(paneKey(t, side));
+  const paneById = useCallback((id: number, side: Side) => panes.current.get(`${id}:${side}`), []);
+  const tools = useDualPaneTools(tab, paneById, setJob);
 
   const updateTab = useCallback((id: number, patch: Partial<Tab>) => {
     setTabs((ts) => ts?.map((t) => (t.id === id ? { ...t, ...patch } : t)) ?? ts);
@@ -165,6 +172,7 @@ export function App() {
     }
     const label = kind === "copy" ? "複製" : "移動";
     let policy: ConflictPolicy = "keepBoth";
+    const verify = kind === "copy" && tools.verifyCopies;
     try {
       const conflicts = await api.countConflicts({ kind, sources, destination, policy });
       if (conflicts > 0) {
@@ -182,8 +190,9 @@ export function App() {
     setBusy(true);
     setJob(`${label}中…`);
     try {
-      const result = await api.runTransfer(id, { kind, sources, destination, policy });
+      const result = await api.runTransfer(id, { kind, sources, destination, policy, verify });
       let summary = `已${label}：成功 ${result.succeeded}`;
+      if (verify && result.verified) summary += `（已驗證 ${result.verified}）`;
       if (result.skipped > 0) summary += `，略過 ${result.skipped}`;
       if (result.errors.length > 0) summary += `，失敗 ${result.errors.length}（${result.errors[0]}）`;
       if (result.cancelled) summary += "，其餘已取消";
@@ -277,6 +286,11 @@ export function App() {
         return openRename(source, target);
       case "undoRename":
         return void undoRename();
+      case "hash": {
+        const paths = source.selectedPaths();
+        if (paths.length > 0) setModal({ kind: "hash", paths, source });
+        return;
+      }
     }
   };
 
@@ -290,6 +304,12 @@ export function App() {
       } else if (e.ctrlKey && key === "w") {
         e.preventDefault();
         closeTab(selected);
+      } else if (e.ctrlKey && e.shiftKey && key === "d") {
+        e.preventDefault();
+        tools.toggleCompare();
+      } else if (e.ctrlKey && e.shiftKey && key === "s") {
+        e.preventDefault();
+        tools.sync.toggle();
       } else if (e.ctrlKey && key === "tab") {
         e.preventDefault();
         if (tabs) setSelected((s) => (s + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length);
@@ -304,7 +324,7 @@ export function App() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("contextmenu", noMenu);
     };
-  }, [addTab, closeTab, selected, tabs]);
+  }, [addTab, closeTab, selected, tabs, tools]);
 
   const titles = useMemo(() => tabs?.map((t) => folderName(t.active === "left" ? t.left : t.right)) ?? [], [tabs]);
 
@@ -359,7 +379,11 @@ export function App() {
                 active={t.active === side}
                 visible={i === selected}
                 onActivate={() => t.active !== side && updateTab(t.id, { active: side })}
-                onPathChange={(path) => updateTab(t.id, { [side]: path } as Partial<Tab>)}
+                onPathChange={(path) => {
+                  tools.onPathChange(t, side, path);
+                  updateTab(t.id, { [side]: path } as Partial<Tab>);
+                }}
+                {...tools.paneProps(t, side)}
                 onSwitchPane={() => {
                   updateTab(t.id, { active: other(side) });
                   pane(t, other(side))?.focus();
@@ -370,6 +394,13 @@ export function App() {
           </div>
         ))}
       </main>
+
+      <CompareBar
+        compare={tools.compare}
+        onSelectDifferences={tools.selectDifferences}
+        onOpenFolder={(relative) => void tools.openFolder(relative)}
+        onRerun={tools.rerun}
+      />
 
       <footer className="statusbar">
         <span className="job" title={job}>
@@ -385,6 +416,14 @@ export function App() {
             復原改名
           </button>
         )}
+        <ToolsStatus
+          comparing={tools.comparing}
+          onToggleCompare={tools.toggleCompare}
+          syncOn={tools.sync.on}
+          onToggleSync={tools.sync.toggle}
+          verifyCopies={tools.verifyCopies}
+          onToggleVerify={tools.setVerifyCopies}
+        />
         <span className="hints">F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格・Ctrl+T 新分頁</span>
       </footer>
 
@@ -397,6 +436,15 @@ export function App() {
           scopeText={modal.scope}
           onApply={(rules) => void applyRename(rules)}
           onCancel={() => {
+            setModal(null);
+            modal.source.focus();
+          }}
+        />
+      )}
+      {modal?.kind === "hash" && (
+        <HashDialog
+          paths={modal.paths}
+          onClose={() => {
             setModal(null);
             modal.source.focus();
           }}

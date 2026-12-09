@@ -6,7 +6,7 @@
 //! - 連結資料夾（junction / symlink）保留成連結，不跟進去，避免無限遞迴。
 //! - 不能把資料夾放進它自己裡面，透過連結別名也一樣。
 
-use crate::paths;
+use crate::{hash, paths};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -39,6 +39,9 @@ pub struct Job {
     pub destination: String,
     #[serde(default)]
     pub policy: Policy,
+    /// 複製完成後用 SHA-256 比對來源與目的地（移動不適用，來源已不存在）。
+    #[serde(default)]
+    pub verify: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +59,8 @@ pub struct Outcome {
     pub skipped: usize,
     pub errors: Vec<String>,
     pub cancelled: bool,
+    /// 已驗證內容一致的項目數。
+    pub verified: usize,
 }
 
 /// 跨磁碟移動時，目的地已完整，只是來源沒刪乾淨。
@@ -109,9 +114,16 @@ pub fn run(job: &Job, mut progress: impl FnMut(Progress), cancel: &AtomicBool) -
         let name = file_name(&source);
         progress(Progress { done, total, current: Some(name.clone()) });
 
-        match transfer_one(job, &source, &dest, &name, cancel) {
-            Ok(true) => outcome.succeeded += 1,
-            Ok(false) => outcome.skipped += 1,
+        let result = match transfer_one(job, &source, &dest, &name, cancel) {
+            Ok(Some(target)) if job.verify && job.kind == Kind::Copy => verify(&source, &target, cancel).map(|()| {
+                outcome.verified += 1;
+                Some(target)
+            }),
+            other => other,
+        };
+        match result {
+            Ok(Some(_)) => outcome.succeeded += 1,
+            Ok(None) => outcome.skipped += 1,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 outcome.cancelled = true;
                 break;
@@ -124,8 +136,18 @@ pub fn run(job: &Job, mut progress: impl FnMut(Progress), cancel: &AtomicBool) -
     outcome
 }
 
-/// 回傳 Ok(true) 表示完成，Ok(false) 表示略過。
-fn transfer_one(job: &Job, source: &Path, dest: &Path, name: &str, cancel: &AtomicBool) -> io::Result<bool> {
+/// 複製後比對內容；不一致時回報錯誤（已複製的項目保留，方便使用者自行檢查）。
+fn verify(source: &Path, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    match hash::same_content(source, target, cancel) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(fail("驗證失敗：複製後的內容與來源不一致。")),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+        Err(e) => Err(fail(format!("無法驗證：{e}"))),
+    }
+}
+
+/// 回傳 Ok(Some(目的地)) 表示完成，Ok(None) 表示略過。
+fn transfer_one(job: &Job, source: &Path, dest: &Path, name: &str, cancel: &AtomicBool) -> io::Result<Option<PathBuf>> {
     let meta = fs::symlink_metadata(source).map_err(|_| fail("來源已不存在。"))?;
     let is_dir = meta.is_dir() || (meta.file_type().is_symlink() && source.is_dir() && job.kind == Kind::Copy);
     if is_dir && paths::is_same_or_inside_resolved(dest, source) {
@@ -136,24 +158,24 @@ fn transfer_one(job: &Job, source: &Path, dest: &Path, name: &str, cancel: &Atom
     let same_item = paths::same(source, &target);
 
     if same_item && job.kind == Kind::Move {
-        return Ok(false);
+        return Ok(None);
     }
     if same_item || !paths::exists(&target) {
         let target = if same_item { dest.join(paths::unique_name(dest, name, is_dir)) } else { target };
         transfer(job.kind, source, &target, is_dir, cancel)?;
-        return Ok(true);
+        return Ok(Some(target));
     }
 
     match job.policy {
-        Policy::Skip => Ok(false),
+        Policy::Skip => Ok(None),
         Policy::KeepBoth => {
             let target = dest.join(paths::unique_name(dest, name, is_dir));
             transfer(job.kind, source, &target, is_dir, cancel)?;
-            Ok(true)
+            Ok(Some(target))
         }
         Policy::Overwrite => {
             replace_existing(job.kind, source, &target, is_dir, cancel)?;
-            Ok(true)
+            Ok(Some(target))
         }
     }
 }
@@ -296,6 +318,7 @@ mod tests {
             sources: sources.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
             destination: dest.to_string_lossy().into_owned(),
             policy,
+            verify: false,
         }
     }
 
@@ -460,6 +483,41 @@ mod tests {
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[1].current.as_deref(), Some("b.txt"));
         assert_eq!((seen[2].done, seen[2].current.clone()), (2, None));
+    }
+
+    #[test]
+    fn verify_defaults_to_off_and_checks_copies_when_on() {
+        let parsed: Job = serde_json::from_str(r#"{"kind":"copy","sources":[],"destination":"x"}"#).unwrap();
+        assert!(!parsed.verify);
+
+        let (_t, src, dst) = setup();
+        fs::write(src.join("a.txt"), "A").unwrap();
+        let folder = src.join("f");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("b.txt"), "B").unwrap();
+
+        let mut checked = job(Kind::Copy, &[&src.join("a.txt"), &folder], &dst, Policy::KeepBoth);
+        checked.verify = true;
+        let out = go(&checked);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!((out.succeeded, out.verified), (2, 2));
+
+        // 同名保留兩者時驗證的是新產生的複本。
+        let out = go(&checked);
+        assert_eq!((out.succeeded, out.verified), (2, 2));
+        assert_eq!(read(&dst.join("a - 複本.txt")), "A");
+
+        let out = go(&job(Kind::Copy, &[&src.join("a.txt")], &dst, Policy::KeepBoth));
+        assert_eq!((out.succeeded, out.verified), (1, 0));
+    }
+
+    #[test]
+    fn verification_reports_a_mismatch() {
+        let (_t, src, dst) = setup();
+        fs::write(src.join("a.txt"), "A").unwrap();
+        fs::write(dst.join("a.txt"), "Z").unwrap();
+        assert!(verify(&src.join("a.txt"), &dst.join("a.txt"), &AtomicBool::new(false)).is_err());
+        assert!(verify(&src.join("a.txt"), &src.join("a.txt"), &AtomicBool::new(false)).is_ok());
     }
 
     #[cfg(unix)]
