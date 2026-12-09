@@ -1,4 +1,6 @@
 :root {
+  /* 讓捲軸、核取方塊、下拉選單等原生元件也跟著深色模式。 */
+  color-scheme: light dark;
   --bg: #f6f7f9;
   --panel: #ffffff;
   --text: #1f2328;
@@ -107,6 +109,8 @@ select:focus {
   padding: 6px 8px 0;
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
+  /* 選取的分頁往下凸 1px 蓋住底線，不加這行會多出一條垂直捲軸。 */
+  overflow-y: hidden;
 }
 
 .tab {
@@ -240,7 +244,10 @@ select:focus {
   padding: 0 10px;
 }
 
+/* 標題列與清單都保留捲軸的寬度，欄位才會對齊（Windows 的捲軸會佔位）。 */
 .list-header {
+  overflow: hidden;
+  scrollbar-gutter: stable;
   height: 26px;
   color: var(--muted);
   border-bottom: 1px solid var(--border);
@@ -250,6 +257,7 @@ select:focus {
 .list {
   position: relative;
   overflow: auto;
+  scrollbar-gutter: stable;
   outline: none;
   min-height: 0;
 }
@@ -494,6 +502,18 @@ select:focus {
   display: grid;
   gap: 4px;
   color: var(--muted);
+}
+
+/* 輸入框有預設寬度，不設 min-width: 0 會把右欄撐出對話框。 */
+.rename-form label,
+.number-options label {
+  min-width: 0;
+}
+
+.rename-form input:not([type="checkbox"]),
+.rename-form select {
+  width: 100%;
+  min-width: 0;
 }
 
 .rename-form label.check {

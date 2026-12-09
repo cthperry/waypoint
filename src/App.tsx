@@ -122,26 +122,24 @@ export function App() {
     setTabs((ts) => ts?.map((t) => (t.id === id ? { ...t, ...patch } : t)) ?? ts);
   }, []);
 
+  // 不在 setTabs 的更新函式裡呼叫 setSelected：開發模式（StrictMode）會把更新函式執行兩次，
+  // 關閉目前分頁之前的分頁時選取位置會被減兩次。
   const addTab = useCallback(() => {
-    setTabs((ts) => {
-      if (!ts) return ts;
-      const base = ts[selected];
-      const created = base ? newTab(base.left, base.right, base.active) : newTab(defaults.current.home, defaults.current.downloads);
-      setSelected(ts.length);
-      return [...ts, created];
-    });
-  }, [selected]);
+    if (!tabs) return;
+    const base = tabs[selected];
+    const created = base ? newTab(base.left, base.right, base.active) : newTab(defaults.current.home, defaults.current.downloads);
+    setTabs([...tabs, created]);
+    setSelected(tabs.length);
+  }, [tabs, selected]);
 
   const closeTab = useCallback(
     (index: number) => {
-      setTabs((ts) => {
-        if (!ts || ts.length <= 1) return ts;
-        const next = ts.filter((_, i) => i !== index);
-        setSelected((s) => (index < s || s >= next.length ? Math.max(0, s - 1) : s));
-        return next;
-      });
+      if (!tabs || tabs.length <= 1) return;
+      const next = tabs.filter((_, i) => i !== index);
+      setTabs(next);
+      setSelected(index < selected || selected >= next.length ? Math.max(0, selected - 1) : selected);
     },
-    [],
+    [tabs, selected],
   );
 
   /** 重新整理所有正在顯示這些資料夾的窗格（含其他分頁）。 */
@@ -192,6 +190,8 @@ export function App() {
       const conflicts = await api.countConflicts({ kind, sources, destination, policy });
       if (conflicts > 0) {
         const chosen = await askConflict(conflicts, folderName(destination));
+        // 對話框關閉後焦點回到來源清單，鍵盤才能繼續操作。
+        source.focus();
         if (!chosen) return;
         policy = chosen;
       }
