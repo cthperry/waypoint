@@ -112,7 +112,7 @@ pub(crate) fn read_children(dir: &Path) -> io::Result<Vec<Child>> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
     };
 
     let pattern = long_path(dir).join("*");
@@ -144,7 +144,8 @@ pub(crate) fn read_children(dir: &Path) -> io::Result<Vec<Child>> {
             out.push(Child {
                 name,
                 is_dir,
-                hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
+                // 與清單一致：隱藏或系統屬性都算隱藏
+                hidden: attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
                 descend: is_dir && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0,
                 size: (!is_dir).then_some(size),
                 modified: filetime_to_unix_ms(ft),
@@ -195,6 +196,7 @@ mod tests {
         fs::write(root.join("a/b/c/deep.txt"), "12345").unwrap();
         fs::write(root.join("報告/期末.docx"), "x").unwrap();
         fs::write(root.join(".hidden"), "").unwrap();
+        mark_hidden(&root.join(".hidden"));
         for i in 0..50 {
             fs::write(root.join(format!("a/f{i}.log")), "").unwrap();
         }
@@ -213,6 +215,18 @@ mod tests {
         let docx = (0..idx.len() as u32).find(|&i| idx.name(i) == "期末.docx").unwrap();
         assert!(idx.pinyin_key(docx).is_some());
     }
+
+    /// Windows 看檔案屬性（點開頭不算隱藏），其他平台看點開頭。
+    #[cfg(windows)]
+    fn mark_hidden(path: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) }, 0);
+    }
+
+    #[cfg(not(windows))]
+    fn mark_hidden(_path: &Path) {}
 
     #[test]
     fn missing_root_gives_empty_index() {
