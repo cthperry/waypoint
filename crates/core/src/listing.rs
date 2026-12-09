@@ -28,10 +28,15 @@ pub struct Listing {
     pub parent: Option<String>,
     pub crumbs: Vec<paths::Crumb>,
     pub entries: Vec<FileEntry>,
+    /// 位於壓縮檔內時為壓縮檔路徑（唯讀）。
+    pub archive: Option<String>,
 }
 
 pub fn list(path: &Path, show_hidden: bool) -> io::Result<Listing> {
     let full = paths::normalize(path);
+    if let Some(location) = crate::archive::locate(&full) {
+        return crate::archive::list(&location);
+    }
     let meta = fs::metadata(&full)?;
     if !meta.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, "這不是資料夾"));
@@ -74,6 +79,7 @@ pub fn list(path: &Path, show_hidden: bool) -> io::Result<Listing> {
         parent: paths::parent(&full).map(|p| paths::to_string(&p)),
         crumbs: paths::breadcrumbs(&full),
         entries,
+        archive: None,
     })
 }
 
