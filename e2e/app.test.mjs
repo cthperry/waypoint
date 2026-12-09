@@ -307,6 +307,24 @@ appTest("空白鍵快速預覽：開啟文字預覽、Esc 關閉後鍵盤仍可�
   assert.equal(await cursorName(pane), "report.txt");
 });
 
+appTest("Ctrl+E 搜尋：輸入關鍵字、Enter 跳到所在資料夾並選取、Esc 關閉", async (page) => {
+  const pane = left(page);
+  await page.keyboard.press("Control+e");
+  const panel = page.locator(".search-panel");
+  await panel.waitFor();
+  await page.keyboard.type("budget");
+  await panel.locator(".search-row", { hasText: "budget.xlsx" }).waitFor();
+  await page.keyboard.press("Enter");
+  await panel.waitFor({ state: "detached" });
+  await expectPath(pane, `${HOME}\\Documents`);
+  await eventually(async () => assert.deepEqual(await selectedNames(pane), ["budget.xlsx"]));
+
+  await page.keyboard.press("Control+e");
+  await panel.waitFor();
+  await page.keyboard.press("Escape");
+  await panel.waitFor({ state: "detached" });
+});
+
 appTest("Tab 切換左右窗格，鍵盤操作跟著換邊", async (page) => {
   await page.keyboard.press("Tab");
   assert.match(await right(page).getAttribute("class"), /active/);

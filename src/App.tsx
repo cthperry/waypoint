@@ -17,6 +17,7 @@ import { extractToOther } from "./components/archiveActions";
 import { RenameDialog } from "./components/RenameDialog";
 import { ToolsStatus } from "./components/ToolsStatus";
 import { useDualPaneTools } from "./components/useDualPaneTools";
+import { SearchPanel } from "./components/SearchPanel";
 import { samePath } from "./lib/navigator";
 
 interface Tab {
@@ -49,6 +50,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [journal, setJournal] = useState<RenameJournal | null>(null);
   const [modal, setModal] = useState<Modal>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
   const panes = useRef(new Map<string, PaneHandle>());
   const transferSeq = useRef(0);
   const activeTransfer = useRef<{ id: number; label: string } | null>(null);
@@ -327,6 +329,9 @@ export function App() {
       } else if (e.ctrlKey && e.shiftKey && key === "s") {
         e.preventDefault();
         tools.sync.toggle();
+      } else if (e.ctrlKey && key === "e") {
+        e.preventDefault();
+        setSearchOpen(true);
       } else if (e.ctrlKey && key === "tab") {
         e.preventDefault();
         if (tabs) setSelected((s) => (s + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length);
@@ -382,6 +387,9 @@ export function App() {
         ))}
         <button className="tab-add" title="新增分頁（Ctrl+T）" onClick={addTab}>
           +
+        </button>
+        <button className="search-open" title="搜尋整台電腦的檔名（Ctrl+E）" onClick={() => setSearchOpen(true)}>
+          搜尋（Ctrl+E）
         </button>
       </header>
 
@@ -449,8 +457,22 @@ export function App() {
           verifyCopies={tools.verifyCopies}
           onToggleVerify={tools.setVerifyCopies}
         />
-        <span className="hints">Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格</span>
+        <span className="hints">Ctrl+E 搜尋・Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格</span>
       </footer>
+
+      <SearchPanel
+        open={searchOpen}
+        activeFolder={() => pane(tab, tab.active)?.path() ?? (tab.active === "left" ? tab.left : tab.right)}
+        onReveal={(hit) => {
+          setSearchOpen(false);
+          const target = pane(tab, tab.active);
+          if (target) void target.reveal(hit.folder, hit.path);
+        }}
+        onClose={() => {
+          setSearchOpen(false);
+          pane(tab, tab.active)?.focus();
+        }}
+      />
 
       {modal?.kind === "conflict" && (
         <ConflictDialog conflicts={modal.conflicts} destinationName={modal.destination} onChoose={modal.resolve} />

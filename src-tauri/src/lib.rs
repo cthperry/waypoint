@@ -2,6 +2,7 @@
 
 mod compare_cmd;
 mod preview_cmd;
+mod search_cmd;
 
 use perry_core::{archive, listing, paths, rename, session, transfer};
 use serde::Serialize;
@@ -160,6 +161,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::new(Transfers::default()))
         .manage(Arc::new(compare_cmd::Tasks::default()))
+        .manage(search_cmd::SearchState::default())
         .invoke_handler(tauri::generate_handler![
             default_paths,
             list_dir,
@@ -180,6 +182,10 @@ pub fn run() {
             compare_cmd::compare_folders,
             compare_cmd::hash_files,
             compare_cmd::cancel_task,
+            search_cmd::search_start,
+            search_cmd::search_status,
+            search_cmd::search_cancel,
+            search_cmd::search_query,
         ])
         .run(tauri::generate_context!())
         .expect("無法啟動 Perry檔案總管");
