@@ -1,0 +1,228 @@
+/* 資料夾比對：列標示與比對工具列。顏色在亮色、暗色主題都要看得清楚。 */
+:root {
+  --cmp-left-only: #0f766e;
+  --cmp-left-only-bg: rgba(15, 118, 110, 0.1);
+  --cmp-right-only: #7c3aed;
+  --cmp-right-only-bg: rgba(124, 58, 237, 0.1);
+  --cmp-different: #c2410c;
+  --cmp-different-bg: rgba(234, 88, 12, 0.12);
+  --cmp-same: #94a3b8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --cmp-left-only: #2dd4bf;
+    --cmp-left-only-bg: rgba(45, 212, 191, 0.12);
+    --cmp-right-only: #c4a5ff;
+    --cmp-right-only-bg: rgba(196, 165, 255, 0.13);
+    --cmp-different: #fb923c;
+    --cmp-different-bg: rgba(251, 146, 60, 0.14);
+    --cmp-same: #64748b;
+  }
+}
+
+.row.cmp-leftOnly {
+  --cmp-color: var(--cmp-left-only);
+  --cmp-bg: var(--cmp-left-only-bg);
+}
+
+.row.cmp-rightOnly {
+  --cmp-color: var(--cmp-right-only);
+  --cmp-bg: var(--cmp-right-only-bg);
+}
+
+.row.cmp-different {
+  --cmp-color: var(--cmp-different);
+  --cmp-bg: var(--cmp-different-bg);
+}
+
+.row.cmp-same {
+  --cmp-color: var(--cmp-same);
+  --cmp-bg: transparent;
+}
+
+.row[class*=" cmp-"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 3px;
+  bottom: 3px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--cmp-color);
+}
+
+.row[class*=" cmp-"]:not(.selected):not(:hover) {
+  background: var(--cmp-bg);
+}
+
+.row.cmp-leftOnly .col-name,
+.row.cmp-rightOnly .col-name,
+.row.cmp-different .col-name {
+  color: var(--cmp-color);
+  font-weight: 600;
+}
+
+/* 比對工具列 */
+.compare-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 12px;
+}
+
+.compare-bar button {
+  border-color: var(--border);
+  padding: 1px 10px;
+}
+
+.compare-bar button.pressed {
+  background: var(--selected-strong);
+  border-color: var(--accent);
+}
+
+.compare-bar label.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.compare-summary {
+  display: inline-flex;
+  flex: 1;
+  min-width: 0;
+  gap: 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cmp-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cmp-legend::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--cmp-color);
+}
+
+.cmp-legend.cmp-leftOnly {
+  --cmp-color: var(--cmp-left-only);
+}
+
+.cmp-legend.cmp-rightOnly {
+  --cmp-color: var(--cmp-right-only);
+}
+
+.cmp-legend.cmp-different {
+  --cmp-color: var(--cmp-different);
+}
+
+.cmp-legend.cmp-same {
+  --cmp-color: var(--cmp-same);
+}
+
+.compare-folders {
+  position: relative;
+}
+
+.compare-folder-list {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  z-index: 15;
+  min-width: 320px;
+  max-height: 300px;
+  overflow: auto;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+
+.compare-bar .compare-folder-list button {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  border-color: transparent;
+  padding: 5px 8px;
+  text-align: left;
+}
+
+.compare-folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 狀態列上的開關（比對、同步瀏覽、複製後驗證） */
+.statusbar .tool-toggle.on {
+  background: var(--selected-strong);
+  border-color: var(--accent);
+}
+
+.statusbar label.tool-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+/* SHA-256 對話框 */
+.hash-list {
+  display: grid;
+  gap: 8px;
+}
+
+.hash-item {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
+  align-items: center;
+}
+
+.hash-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.hash-value {
+  grid-column: 1;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+  user-select: text;
+}
+
+.hash-item button {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  border-color: var(--border);
+}
+
+.hash-progress {
+  height: 6px;
+  margin: 6px 0 10px;
+  border-radius: 3px;
+  background: var(--row-hover);
+  overflow: hidden;
+}
+
+.hash-progress > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.1s linear;
+}

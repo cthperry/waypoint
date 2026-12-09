@@ -664,6 +664,7 @@ pub(crate) mod tests {
             sources: sources.iter().map(|p| paths::to_string(p)).collect(),
             destination: paths::to_string(dest),
             policy,
+            verify: false,
         }
     }
 

@@ -46,6 +46,8 @@ export interface TransferJob {
   sources: string[];
   destination: string;
   policy: ConflictPolicy;
+  /** 複製後用 SHA-256 驗證（只對複製有效）。 */
+  verify?: boolean;
 }
 
 export interface TransferProgress {
@@ -59,6 +61,7 @@ export interface TransferOutcome {
   skipped: number;
   errors: string[];
   cancelled: boolean;
+  verified?: number;
 }
 
 export type CaseMode = "keep" | "lower" | "upper";

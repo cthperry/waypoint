@@ -1,5 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { api, type FileEntry, type Listing } from "../api";
+import { hiddenWhenDiffOnly, markKey, type RowMark } from "../lib/compare";
 import { filterByName } from "../lib/filter";
 import { formatDate, formatSize, typeLabel } from "../lib/format";
 import { createNav, goBack, goForward, visit, type NavState } from "../lib/navigator";
@@ -8,7 +9,7 @@ import { previewApi } from "../previewApi";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { PreviewOverlay } from "./PreviewOverlay";
 
-export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename" | "extract";
+export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename" | "extract" | "hash";
 
 export interface PaneHandle {
   path: () => string;
@@ -17,6 +18,10 @@ export interface PaneHandle {
   refresh: () => Promise<void>;
   focus: () => void;
   showStatus: (text: string) => void;
+  /** 前往資料夾（記入瀏覽紀錄）；失敗時保留原本內容並回傳 false。 */
+  navigate: (path: string) => Promise<boolean>;
+  /** 把選取改成這些路徑（只選目前清單中有的項目）。 */
+  selectPaths: (paths: string[]) => void;
 }
 
 interface Props {
@@ -29,13 +34,28 @@ interface Props {
   onSwitchPane: () => void;
   /** 游標所在項目改變時通知（側邊預覽窗格用）。 */
   onCursorChange?: (path: string | null) => void;
+  /** 資料夾比對時每一列的標示，鍵為 markKey(路徑)。 */
+  compareMarks?: ReadonlyMap<string, RowMark> | null;
+  /** 比對時只顯示差異（藏起相同的項目）。 */
+  hideSame?: boolean;
 }
 
 const ROW = 26;
 const OVERSCAN = 8;
 
 export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
-  const { initialPath, active, visible, onActivate, onPathChange, onCommand: sendCommand, onSwitchPane, onCursorChange } = props;
+  const {
+    initialPath,
+    active,
+    visible,
+    onActivate,
+    onPathChange,
+    onCommand: sendCommand,
+    onSwitchPane,
+    onCursorChange,
+    compareMarks,
+    hideSame,
+  } = props;
   const [nav, setNav] = useState<NavState>(() => createNav(initialPath));
   const [listing, setListing] = useState<Listing | null>(null);
   const [filter, setFilter] = useState("");
@@ -58,7 +78,11 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const navRef = useRef(nav);
   navRef.current = nav;
 
-  const entries = useMemo(() => filterByName(listing?.entries ?? [], filter), [listing, filter]);
+  const entries = useMemo(() => {
+    const matched = filterByName(listing?.entries ?? [], filter);
+    if (!hideSame || !compareMarks) return matched;
+    return matched.filter((e) => !hiddenWhenDiffOnly(compareMarks.get(markKey(e.path))));
+  }, [listing, filter, hideSame, compareMarks]);
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
 
@@ -162,8 +186,22 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       refresh,
       focus: () => listRef.current?.focus(),
       showStatus,
+      navigate,
+      selectPaths: (paths: string[]) => {
+        const wanted = new Set(paths.map(markKey));
+        const list = entriesRef.current;
+        const chosen = list.filter((e) => wanted.has(markKey(e.path)));
+        setSelected(new Set(chosen.map((e) => e.path)));
+        const first = chosen.length ? list.indexOf(chosen[0]) : -1;
+        if (first >= 0) {
+          setCursor(first);
+          setAnchor(first);
+          const el = listRef.current;
+          if (el) el.scrollTop = Math.max(0, first * ROW - el.clientHeight / 2);
+        }
+      },
     }),
-    [selectedPaths, refresh, showStatus],
+    [selectedPaths, refresh, showStatus, navigate],
   );
 
   const ensureVisible = (index: number) => {
@@ -363,6 +401,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     { label: "刪除到資源回收筒", shortcut: "Delete", disabled: !hasSelection, action: () => onCommand("delete") },
     { separator: true },
     { label: "複製路徑", shortcut: "Ctrl+Shift+C", action: () => void copyPaths() },
+    { label: "計算 SHA-256", disabled: !entries.some((x) => selected.has(x.path) && !x.isDir), action: () => onCommand("hash") },
     {
       label: "在檔案總管中顯示",
       action: () =>
@@ -481,10 +520,12 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
           {entries.slice(start, end).map((entry, offset) => {
             const index = start + offset;
             const isSelected = selected.has(entry.path);
+            const mark = compareMarks?.get(markKey(entry.path));
             return (
               <div
                 key={entry.path}
-                className={`row${isSelected ? " selected" : ""}${index === cursor && active ? " cursor" : ""}${entry.hidden ? " hidden-item" : ""}`}
+                className={`row${isSelected ? " selected" : ""}${index === cursor && active ? " cursor" : ""}${entry.hidden ? " hidden-item" : ""}${mark ? ` cmp-${mark.status}` : ""}`}
+                title={mark?.title}
                 style={{ top: index * ROW, height: ROW }}
                 onMouseDown={(e) => {
                   if (e.button === 0) clickRow(index, e);
@@ -508,7 +549,9 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
           })}
         </div>
         {listing && entries.length === 0 && (
-          <div className="empty">{filter ? "沒有符合篩選的項目" : "這個資料夾是空的"}</div>
+          <div className="empty">
+            {filter ? "沒有符合篩選的項目" : hideSame && compareMarks && total > 0 ? "兩側內容相同" : "這個資料夾是空的"}
+          </div>
         )}
       </div>
 
