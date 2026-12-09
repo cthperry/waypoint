@@ -26,6 +26,12 @@ try {
     await page.waitForTimeout(150);
     await page.screenshot({ path: out(`main-${colorScheme}.png`) });
 
+    // 磁碟選單
+    await left.locator(".drive-button").click();
+    await page.locator(".drive-menu .drive-item").first().waitFor();
+    await page.screenshot({ path: out(`drives-${colorScheme}.png`) });
+    await page.keyboard.press("Escape");
+
     // 右鍵選單
     await left.locator(".row", { hasText: "notes.txt" }).click({ button: "right" });
     await page.locator(".context-menu").waitFor();

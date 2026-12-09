@@ -382,6 +382,14 @@
   }
 
   const commands = {
+    list_drives: () =>
+      [...drives.keys()].sort().map((k, i) => ({
+        path: `${k.toUpperCase()}\\`,
+        label: i === 0 ? "系統" : "",
+        kind: "fixed",
+        total: 500 * 1024 ** 3,
+        free: (i === 0 ? 120 : 30) * 1024 ** 3,
+      })),
     default_paths: () => ({ home: HOME, downloads: `${HOME}\\Downloads` }),
     list_dir: async (args) => {
       if (state.listDelay) await sleep(state.listDelay);

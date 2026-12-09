@@ -419,6 +419,77 @@ select:focus {
   background: var(--border);
 }
 
+/* 磁碟選單 */
+.drive-button {
+  min-width: 52px;
+  font-weight: 600;
+}
+
+.drive-menu {
+  min-width: 300px;
+}
+
+.drive-item {
+  justify-content: flex-start;
+  align-items: center;
+  gap: 12px;
+  border-radius: 6px;
+}
+
+.drive-item.cursor {
+  background: var(--row-hover);
+}
+
+.drive-item.current .drive-letter {
+  color: var(--accent);
+}
+
+.drive-letter {
+  width: 28px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.drive-info {
+  display: grid;
+  flex: 1;
+  gap: 3px;
+  min-width: 0;
+}
+
+.drive-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drive-bar {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--border);
+}
+
+.drive-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.drive-bar.full > span {
+  background: var(--danger);
+}
+
+.drive-free,
+.drive-empty {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.drive-empty {
+  padding: 8px 10px;
+}
+
 /* 對話框 */
 .dialog-backdrop {
   position: fixed;

@@ -4,7 +4,7 @@ mod compare_cmd;
 mod preview_cmd;
 mod search_cmd;
 
-use perry_core::{archive, listing, paths, rename, session, transfer};
+use perry_core::{archive, drives, listing, paths, rename, session, transfer};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +49,12 @@ fn default_paths() -> DefaultPaths {
         downloads: paths::to_string(if downloads.is_dir() { &downloads } else { &home }),
         home: paths::to_string(&home),
     }
+}
+
+/// 列出磁碟（含標籤與剩餘空間）。網路磁碟可能較慢，放到背景執行緒。
+#[tauri::command]
+async fn list_drives() -> CmdResult<Vec<drives::Drive>> {
+    blocking(drives::list).await
 }
 
 /// 列出資料夾。輸入可以含 %VAR%、~ 或引號。
@@ -164,6 +170,7 @@ pub fn run() {
         .manage(search_cmd::SearchState::default())
         .invoke_handler(tauri::generate_handler![
             default_paths,
+            list_drives,
             list_dir,
             load_session,
             save_session,
