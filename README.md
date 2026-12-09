@@ -40,6 +40,8 @@
 npm install
 npm run tauri dev      # 開發模式
 npm test               # 介面工具函式測試
+npm run test:e2e       # 介面端對端測試（Chromium + 假的 Tauri 與檔案系統，需要已安裝 Playwright）
+npm run screenshots    # 產生淺色／深色介面截圖到 e2e/.out/
 cargo test -p perry-core   # 核心測試
 npx tauri build        # 產生 target/release/perry-file-manager.exe 與安裝檔
 ```
