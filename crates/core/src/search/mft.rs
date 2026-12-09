@@ -79,7 +79,7 @@ pub(crate) fn parse_enum_output(buf: &[u8], out: &mut Records) -> Option<(u64, u
             let name_len = u16_at(rec, 56)? as usize;
             let name_off = u16_at(rec, 58)? as usize;
             if let Some(raw) = rec.get(name_off..name_off + name_len) {
-                let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let wide: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                 out.push(frn, parent, attrs, &String::from_utf16_lossy(&wide));
                 count += 1;
             }
