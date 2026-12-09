@@ -96,6 +96,9 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     await load(navRef.current.path, (p) => ({ ...navRef.current, path: p }), true);
   }, [load]);
 
+  /** 點工具列或麵包屑後把焦點還給清單，鍵盤才能繼續操作。 */
+  const focusList = () => listRef.current?.focus();
+
   const back = () => {
     const prev = goBack(nav);
     if (prev) void load(prev.path, (p) => ({ ...prev, path: p }), false);
@@ -125,6 +128,9 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   useEffect(() => {
     if (active && visible) listRef.current?.focus();
   }, [active, visible]);
+
+  // 選取改變時收起舊的提示（例如「請先選取要複製的項目」），改回顯示選取摘要。
+  useEffect(() => setStatus(null), [selected]);
 
   const selectedPaths = useCallback(() => {
     const list = entriesRef.current;
@@ -352,16 +358,16 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   return (
     <section className={`pane${active ? " active" : ""}`} onMouseDown={onActivate}>
       <div className="pane-toolbar">
-        <button title="上一頁（Alt+←）" disabled={nav.back.length === 0} onClick={back}>
+        <button title="上一頁（Alt+←）" disabled={nav.back.length === 0} onClick={() => (back(), focusList())}>
           ←
         </button>
-        <button title="下一頁（Alt+→）" disabled={nav.forward.length === 0} onClick={forward}>
+        <button title="下一頁（Alt+→）" disabled={nav.forward.length === 0} onClick={() => (forward(), focusList())}>
           →
         </button>
-        <button title="上一層（Alt+↑ 或 Backspace）" disabled={!listing?.parent} onClick={up}>
+        <button title="上一層（Alt+↑ 或 Backspace）" disabled={!listing?.parent} onClick={() => (up(), focusList())}>
           ↑
         </button>
-        <button title="重新整理（Ctrl+R）" onClick={() => void refresh()}>
+        <button title="重新整理（Ctrl+R）" onClick={() => (void refresh(), focusList())}>
           ⟳
         </button>
         {editingPath ? (
@@ -391,6 +397,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
                   onClick={(e) => {
                     e.stopPropagation();
                     void navigate(c.path);
+                    focusList();
                   }}
                 >
                   {c.label}
