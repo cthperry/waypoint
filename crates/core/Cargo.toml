@@ -3,7 +3,7 @@ name = "perry-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Perry檔案總管的核心邏輯：列舉、排序、複製移動、批次改名、工作階段"
+description = "Perry檔案總管的核心邏輯：列舉、排序、複製移動、批次改名、工作階段、檔名搜尋"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -11,6 +11,19 @@ serde_json = "1"
 regex = "1"
 dunce = "1"
 uuid = { version = "1", features = ["v4"] }
+rayon = "1"
+memchr = "2"
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 tempfile = "3"

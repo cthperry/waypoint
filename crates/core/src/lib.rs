@@ -4,5 +4,6 @@ pub mod listing;
 pub mod natural;
 pub mod paths;
 pub mod rename;
+pub mod search;
 pub mod session;
 pub mod transfer;
