@@ -354,6 +354,10 @@
     return errors;
   }
 
+  function searchStatus() {
+    return { building: false, current: null, scanned: 100, pending: [], roots: [{ path: "C:\\", entries: 100, method: "walk", millis: 5, memoryMb: 1 }], total: 100 };
+  }
+
   // ---- IPC 與事件 ----
   const state = {
     calls: [],
@@ -406,6 +410,26 @@
     reveal_item: ({ path }) => {
       state.revealed.push(path);
       return null;
+    },
+    search_start: () => searchStatus(),
+    search_status: () => searchStatus(),
+    search_cancel: () => null,
+    search_query: ({ text }) => {
+      const words = String(text).toLowerCase().split(/\s+/).filter(Boolean);
+      const hits = [];
+      const walk = (node, path) => {
+        if (!node.isDir || node.lazy) return;
+        for (const child of node.children.values()) {
+          const full = `${path}\\${child.name}`;
+          const name = child.name.toLowerCase();
+          if (words.length && words.every((w) => name.includes(w))) {
+            hits.push({ name: child.name, path: full, folder: path.endsWith(":") ? `${path}\\` : path, isDir: child.isDir, hidden: !!child.hidden, size: child.isDir ? null : child.size, modified: child.modified });
+          }
+          walk(child, full);
+        }
+      };
+      for (const [drive, root] of drives) walk(root, drive.toUpperCase());
+      return { total: hits.length, hits: hits.slice(0, 500), millis: 1, indexed: 100, building: false, scopeIndexed: true, incomplete: false, error: null };
     },
     preview_item: ({ path }) => {
       const node = lookup(path);

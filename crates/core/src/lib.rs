@@ -8,5 +8,6 @@ pub mod natural;
 pub mod paths;
 pub mod preview;
 pub mod rename;
+pub mod search;
 pub mod session;
 pub mod transfer;
