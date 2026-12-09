@@ -1,9 +1,0 @@
-<Solution>
-  <Folder Name="/src/">
-    <Project Path="src/Waypoint.Core/Waypoint.Core.csproj" />
-    <Project Path="src/Waypoint.App/Waypoint.App.csproj" />
-  </Folder>
-  <Folder Name="/tests/">
-    <Project Path="tests/Waypoint.Core.Tests/Waypoint.Core.Tests.csproj" />
-  </Folder>
-</Solution>
