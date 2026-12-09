@@ -247,7 +247,7 @@ appTest("直接打字跳到相符項目", async (page) => {
   assert.equal(await cursorName(pane), "report.txt");
 });
 
-appTest("選取：點選、Ctrl+點選、Shift+點選、Shift+方向鍵、Ctrl+A、空白鍵、Esc", async (page) => {
+appTest("選取：點選、Ctrl+點選、Shift+點選、Shift+方向鍵、Ctrl+A、Ctrl+空白鍵、Esc", async (page) => {
   const pane = left(page);
   await openFolder(page, pane, "Documents");
   await row(pane, "budget.xlsx").click();
@@ -281,15 +281,30 @@ appTest("選取：點選、Ctrl+點選、Shift+點選、Shift+方向鍵、Ctrl+A
   await page.keyboard.press("Escape");
   assert.deepEqual(await selectedNames(pane), []);
 
+  // 空白鍵是快速預覽，Ctrl+空白鍵才切換選取
   await page.keyboard.press("Home");
-  await page.keyboard.press(" ");
+  await page.keyboard.press("Control+Space");
   assert.deepEqual(await selectedNames(pane), []);
-  await page.keyboard.press(" ");
+  await page.keyboard.press("Control+Space");
   assert.deepEqual(await selectedNames(pane), ["Reports"]);
 
   // 點清單空白處取消選取
   await pane.locator(".list").click({ position: { x: 300, y: 500 } });
   assert.deepEqual(await selectedNames(pane), []);
+});
+
+appTest("空白鍵快速預覽：開啟文字預覽、Esc 關閉後鍵盤仍可操作", async (page) => {
+  const pane = left(page);
+  await openFolder(page, pane, "Documents");
+  await row(pane, "notes.txt").click();
+  await page.keyboard.press(" ");
+  const dialog = page.locator(".preview-dialog");
+  await dialog.waitFor();
+  await dialog.getByText("預覽內容：notes.txt").waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await cursorName(pane), "report.txt");
 });
 
 appTest("Tab 切換左右窗格，鍵盤操作跟著換邊", async (page) => {
@@ -549,7 +564,7 @@ appTest("右鍵選單：開啟、選項動作、Esc 與點外面關閉", async (
   assert.deepEqual(await selectedNames(pane), ["notes.txt"]);
   assert.deepEqual(
     await menu.locator(".menu-item > span:first-child").allTextContents(),
-    ["開啟", "複製到另一側", "移動到另一側", "批次改名", "刪除到資源回收筒", "複製路徑", "在檔案總管中顯示", "重新整理"],
+    ["開啟", "快速預覽", "複製到另一側", "移動到另一側", "批次改名", "刪除到資源回收筒", "複製路徑", "計算 SHA-256", "在檔案總管中顯示", "重新整理"],
   );
   // 選單不超出視窗
   const box = await menu.boundingBox();

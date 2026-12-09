@@ -407,6 +407,15 @@
       state.revealed.push(path);
       return null;
     },
+    preview_item: ({ path }) => {
+      const node = lookup(path);
+      if (!node) throw `找不到：${path}`;
+      const name = normalize(path).split("\\").pop();
+      const base = { name, path: normalize(path), isDir: !!node.isDir, size: node.isDir ? null : node.size ?? 0, modified: null, created: null, inArchive: false };
+      if (node.isDir) return { ...base, content: { kind: "folder", folders: 0, files: 0, totalSize: 0, truncated: false } };
+      if (/\.(txt|md)$/i.test(name)) return { ...base, content: { kind: "text", text: `預覽內容：${name}`, encoding: "UTF-8", truncated: false } };
+      return { ...base, content: { kind: "none", reason: null } };
+    },
     "plugin:event|listen": ({ event, handler }) => {
       if (!listeners.has(event)) listeners.set(event, []);
       listeners.get(event).push(handler);
