@@ -3,9 +3,12 @@ import { api, type FileEntry, type Listing } from "../api";
 import { filterByName } from "../lib/filter";
 import { formatDate, formatSize, typeLabel } from "../lib/format";
 import { createNav, goBack, goForward, visit, type NavState } from "../lib/navigator";
+import { isArchiveName } from "../lib/preview";
+import { previewApi } from "../previewApi";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { PreviewOverlay } from "./PreviewOverlay";
 
-export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename";
+export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename" | "extract";
 
 export interface PaneHandle {
   path: () => string;
@@ -24,13 +27,15 @@ interface Props {
   onPathChange: (path: string) => void;
   onCommand: (command: PaneCommand) => void;
   onSwitchPane: () => void;
+  /** 游標所在項目改變時通知（側邊預覽窗格用）。 */
+  onCursorChange?: (path: string | null) => void;
 }
 
 const ROW = 26;
 const OVERSCAN = 8;
 
 export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
-  const { initialPath, active, visible, onActivate, onPathChange, onCommand, onSwitchPane } = props;
+  const { initialPath, active, visible, onActivate, onPathChange, onCommand: sendCommand, onSwitchPane, onCursorChange } = props;
   const [nav, setNav] = useState<NavState>(() => createNav(initialPath));
   const [listing, setListing] = useState<Listing | null>(null);
   const [filter, setFilter] = useState("");
@@ -43,6 +48,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const [scrollTop, setScrollTop] = useState(0);
   const [viewHeight, setViewHeight] = useState(400);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [previewing, setPreviewing] = useState(false);
 
   const listRef = useRef<HTMLDivElement>(null);
   const pathRef = useRef<HTMLInputElement>(null);
@@ -57,6 +63,21 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   entriesRef.current = entries;
 
   const showStatus = useCallback((text: string) => setStatus(text), []);
+
+  // 壓縮檔內唯讀：移動、改名、刪除直接擋下；複製（F5）會解壓縮到另一側。
+  const inArchive = listing?.archive != null;
+  const onCommand = (command: PaneCommand) => {
+    if (inArchive && (command === "move" || command === "rename" || command === "delete")) {
+      setStatus("壓縮檔內為唯讀，只能用 F5 複製（解壓縮）到另一側");
+      return;
+    }
+    sendCommand(command);
+  };
+
+  const cursorPath = entries[cursor]?.path ?? null;
+  const cursorCallback = useRef(onCursorChange);
+  cursorCallback.current = onCursorChange;
+  useEffect(() => cursorCallback.current?.(cursorPath), [cursorPath]);
 
   /** 讀取資料夾；成功才更新畫面，失敗保留原本內容並顯示原因。 */
   const load = useCallback(
@@ -169,7 +190,9 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
 
   const open = (entry: FileEntry | undefined) => {
     if (!entry) return;
-    if (entry.isDir) void navigate(entry.path);
+    if (entry.isDir || (!inArchive && isArchiveName(entry.name))) void navigate(entry.path);
+    else if (inArchive)
+      previewApi.openArchiveEntry(entry.path).catch((e) => setStatus(`無法開啟：${(e as Error).message}`));
     else api.openItem(entry.path).catch((e) => setStatus(`無法開啟：${(e as Error).message}`));
   };
 
@@ -212,6 +235,18 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       return;
     }
     if (e.ctrlKey && key.toLowerCase() === "z") return handled(), onCommand("undoRename");
+    if (e.ctrlKey && key === " ") {
+      handled();
+      const entry = entries[cursor];
+      if (!entry) return;
+      setSelected((s) => {
+        const next = new Set(s);
+        if (next.has(entry.path)) next.delete(entry.path);
+        else next.add(entry.path);
+        return next;
+      });
+      return;
+    }
     if (e.ctrlKey && key.toLowerCase() === "l") return handled(), startEditingPath();
     if (e.ctrlKey && key.toLowerCase() === "f") return handled(), filterRef.current?.focus();
     if (e.ctrlKey && e.shiftKey && key.toLowerCase() === "c") {
@@ -253,18 +288,10 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         if (filter) setFilter("");
         else setSelected(new Set());
         return;
-      case " ": {
+      case " ":
         handled();
-        const entry = entries[cursor];
-        if (!entry) return;
-        setSelected((s) => {
-          const next = new Set(s);
-          if (next.has(entry.path)) next.delete(entry.path);
-          else next.add(entry.path);
-          return next;
-        });
+        if (entries[cursor]) setPreviewing(true);
         return;
-      }
     }
 
     // 直接打字：跳到名稱開頭相符的項目。
@@ -322,6 +349,13 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const firstSelected = entries.find((x) => selected.has(x.path));
   const menuItems: MenuItem[] = [
     { label: "開啟", disabled: !firstSelected, action: () => open(firstSelected) },
+    { label: "快速預覽", shortcut: "Space", disabled: !entries[cursor], action: () => setPreviewing(true) },
+    ...(!inArchive && firstSelected && !firstSelected.isDir && isArchiveName(firstSelected.name)
+      ? [
+          { label: "用預設程式開啟", action: () => void api.openItem(firstSelected.path).catch(() => {}) },
+          { label: "解壓縮到另一側", action: () => onCommand("extract") },
+        ]
+      : []),
     { separator: true },
     { label: "複製到另一側", shortcut: "F5", disabled: !hasSelection, action: () => onCommand("copy") },
     { label: "移動到另一側", shortcut: "F6", disabled: !hasSelection, action: () => onCommand("move") },
@@ -343,6 +377,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const total = listing?.entries.length ?? 0;
   const summary =
     status ??
+    (inArchive ? "壓縮檔（唯讀）・" : "") +
     (selected.size > 0
       ? `已選取 ${selected.size} 個項目${selectedSize ? `（${formatSize(selectedSize)}）` : ""}，共 ${entries.length} 個`
       : filter
@@ -480,6 +515,17 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       <div className={`pane-status${status ? " notice" : ""}`}>{summary}</div>
 
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />}
+      {previewing && entries[cursor] && (
+        <PreviewOverlay
+          path={entries[cursor].path}
+          position={{ index: cursor, total: entries.length }}
+          onClose={() => {
+            setPreviewing(false);
+            listRef.current?.focus();
+          }}
+          onMove={(delta) => moveCursor(cursor + delta, false)}
+        />
+      )}
     </section>
   );
 });

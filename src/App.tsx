@@ -10,6 +10,8 @@ import {
 } from "./api";
 import { ConflictDialog } from "./components/ConflictDialog";
 import { Pane, type PaneCommand, type PaneHandle } from "./components/Pane";
+import { PreviewPanel } from "./components/PreviewPanel";
+import { extractToOther } from "./components/archiveActions";
 import { RenameDialog } from "./components/RenameDialog";
 import { samePath } from "./lib/navigator";
 
@@ -46,6 +48,10 @@ export function App() {
   const transferSeq = useRef(0);
   const activeTransfer = useRef<{ id: number; label: string } | null>(null);
   const defaults = useRef({ home: "C:\\", downloads: "C:\\" });
+  // 側邊預覽窗格（Ctrl+P）：記住每個窗格游標所在的項目，顯示作用中窗格的那一個。
+  const [previewPanel, setPreviewPanel] = useState(false);
+  const [panelPath, setPanelPath] = useState<string | null>(null);
+  const cursors = useRef(new Map<string, string | null>());
 
   // 啟動：還原上次的分頁，沒有就開一個家目錄 + 下載的分頁。
   useEffect(() => {
@@ -95,6 +101,15 @@ export function App() {
   const tab = tabs?.[selected];
   const paneKey = (t: Tab, side: Side) => `${t.id}:${side}`;
   const pane = (t: Tab, side: Side) => panes.current.get(paneKey(t, side));
+
+  useEffect(() => {
+    if (previewPanel && tab) setPanelPath(cursors.current.get(paneKey(tab, tab.active)) ?? null);
+  }, [previewPanel, tab?.id, tab?.active]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const onCursorChange = (t: Tab, side: Side, path: string | null) => {
+    cursors.current.set(paneKey(t, side), path);
+    if (previewPanel && t.id === tab?.id && t.active === side) setPanelPath(path);
+  };
 
   const updateTab = useCallback((id: number, patch: Partial<Tab>) => {
     setTabs((ts) => ts?.map((t) => (t.id === id ? { ...t, ...patch } : t)) ?? ts);
@@ -277,6 +292,8 @@ export function App() {
         return openRename(source, target);
       case "undoRename":
         return void undoRename();
+      case "extract":
+        return void extractToOther(source, target, setJob);
     }
   };
 
@@ -293,6 +310,9 @@ export function App() {
       } else if (e.ctrlKey && key === "tab") {
         e.preventDefault();
         if (tabs) setSelected((s) => (s + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length);
+      } else if (e.ctrlKey && key === "p") {
+        e.preventDefault();
+        setPreviewPanel((v) => !v);
       } else if (e.key === "F5" || e.key === "F3" || e.key === "F7" || (e.ctrlKey && ["r", "f", "p", "g", "j", "u"].includes(key))) {
         e.preventDefault();
       }
@@ -345,7 +365,7 @@ export function App() {
         </button>
       </header>
 
-      <main className="workspace">
+      <main className={`workspace${previewPanel ? " with-preview" : ""}`}>
         {tabs.map((t, i) => (
           <div key={t.id} className="dual" style={{ display: i === selected ? "grid" : "none" }}>
             {(["left", "right"] as Side[]).map((side) => (
@@ -365,10 +385,12 @@ export function App() {
                   pane(t, other(side))?.focus();
                 }}
                 onCommand={(command) => onCommand(t, side, command)}
+                onCursorChange={(path) => onCursorChange(t, side, path)}
               />
             ))}
           </div>
         ))}
+        {previewPanel && <PreviewPanel path={panelPath} onClose={() => setPreviewPanel(false)} />}
       </main>
 
       <footer className="statusbar">
@@ -385,7 +407,10 @@ export function App() {
             復原改名
           </button>
         )}
-        <span className="hints">F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格・Ctrl+T 新分頁</span>
+        <button onClick={() => setPreviewPanel((v) => !v)} title="顯示或隱藏預覽窗格（Ctrl+P）">
+          {previewPanel ? "隱藏預覽" : "預覽窗格"}
+        </button>
+        <span className="hints">Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格・Ctrl+T 新分頁</span>
       </footer>
 
       {modal?.kind === "conflict" && (
