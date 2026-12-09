@@ -1,5 +1,7 @@
 //! 介面與核心之間的指令。所有檔案系統工作都在背景執行緒做，畫面不會卡住。
 
+mod search_cmd;
+
 use perry_core::{listing, paths, rename, session, transfer};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -149,6 +151,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::new(Transfers::default()))
+        .manage(search_cmd::SearchState::default())
         .invoke_handler(tauri::generate_handler![
             default_paths,
             list_dir,
@@ -163,6 +166,10 @@ pub fn run() {
             delete_to_trash,
             open_item,
             reveal_item,
+            search_cmd::search_start,
+            search_cmd::search_status,
+            search_cmd::search_cancel,
+            search_cmd::search_query,
         ])
         .run(tauri::generate_context!())
         .expect("無法啟動 Perry檔案總管");

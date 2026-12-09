@@ -2,7 +2,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRe
 import { api, type FileEntry, type Listing } from "../api";
 import { filterByName } from "../lib/filter";
 import { formatDate, formatSize, typeLabel } from "../lib/format";
-import { createNav, goBack, goForward, visit, type NavState } from "../lib/navigator";
+import { createNav, goBack, goForward, samePath, visit, type NavState } from "../lib/navigator";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
 export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename";
@@ -14,6 +14,8 @@ export interface PaneHandle {
   refresh: () => Promise<void>;
   focus: () => void;
   showStatus: (text: string) => void;
+  /** 前往 `folder` 並選取其中的 `path`（搜尋結果用）。 */
+  reveal: (folder: string, path: string) => Promise<boolean>;
 }
 
 interface Props {
@@ -51,6 +53,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const loadSeq = useRef(0);
   const navRef = useRef(nav);
   navRef.current = nav;
+  const pendingReveal = useRef<string | null>(null);
 
   const entries = useMemo(() => filterByName(listing?.entries ?? [], filter), [listing, filter]);
   const entriesRef = useRef(entries);
@@ -92,6 +95,35 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   );
 
   const navigate = useCallback((path: string) => load(path, (p) => visit(navRef.current, p), false), [load]);
+  const reveal = useCallback(
+    async (folder: string, path: string) => {
+      pendingReveal.current = path;
+      const ok = await navigate(folder);
+      if (!ok) pendingReveal.current = null;
+      return ok;
+    },
+    [navigate],
+  );
+
+  // 搜尋結果跳過來時，等清單載入後選取目標並捲到畫面中間。
+  useEffect(() => {
+    const target = pendingReveal.current;
+    if (!target || !listing) return;
+    pendingReveal.current = null;
+    const index = entries.findIndex((e) => samePath(e.path, target));
+    if (index < 0) {
+      setStatus("找不到這個項目（可能是隱藏檔，或已被移動、刪除）");
+      return;
+    }
+    setSelected(new Set([entries[index].path]));
+    setCursor(index);
+    setAnchor(index);
+    const el = listRef.current;
+    if (el) {
+      el.scrollTop = Math.max(0, index * ROW - el.clientHeight / 2);
+      el.focus();
+    }
+  }, [listing, entries]);
   const refresh = useCallback(async () => {
     await load(navRef.current.path, (p) => ({ ...navRef.current, path: p }), true);
   }, [load]);
@@ -141,8 +173,9 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       refresh,
       focus: () => listRef.current?.focus(),
       showStatus,
+      reveal,
     }),
-    [selectedPaths, refresh, showStatus],
+    [selectedPaths, refresh, showStatus, reveal],
   );
 
   const ensureVisible = (index: number) => {
