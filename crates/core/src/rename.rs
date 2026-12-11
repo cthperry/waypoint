@@ -120,6 +120,47 @@ pub fn is_reserved_device_name(name: &str) -> bool {
         })
 }
 
+/// 檢查單一名稱本身是否能用（空白、非法字元、結尾句點或空白、保留的裝置名稱）。
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        Some("名稱不能空白")
+    } else if name.chars().any(|c| INVALID_CHARS.contains(&c) || (c as u32) < 32) {
+        Some("含有不允許的字元")
+    } else if name.ends_with('.') || name.ends_with(' ') {
+        Some("名稱結尾不能是句點或空白")
+    } else if is_reserved_device_name(name) {
+        Some("是 Windows 保留的裝置名稱")
+    } else {
+        None
+    }
+}
+
+/// 單一項目改名（清單上直接改名用）。名稱有問題或已有同名項目時拒絕；只改大小寫可以。
+/// 回傳改名後的紀錄，供復原使用；名稱沒變時回傳 None。
+pub fn rename_one(path: &Path, new_name: &str) -> io::Result<Option<PlanItem>> {
+    let full = paths::normalize(path);
+    let old_name = full.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| io::Error::other("不能改名磁碟根目錄。"))?;
+    let directory = full.parent().map(paths::to_string).unwrap_or_default();
+    if !paths::exists(&full) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("找不到「{old_name}」，可能已被移動或刪除。")));
+    }
+    if new_name == old_name {
+        return Ok(None);
+    }
+    if let Some(problem) = name_problem(new_name) {
+        let message = if new_name.trim().is_empty() { problem.to_string() } else { format!("{problem}：「{new_name}」") };
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+    let item = PlanItem { directory, old_name, new_name: new_name.to_string(), problem: None };
+    let case_only = name_key(&item.old_name) == name_key(new_name);
+    if !case_only && paths::exists(&item.new_path()) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("已有名為「{new_name}」的項目。")));
+    }
+    execute(vec![(item.old_path(), item.new_path())])?;
+    Ok(Some(item))
+}
+
 /// 依規則算出每個項目的新名稱，並標出空白、非法字元、重複或與現有檔案同名的問題。
 pub fn plan(sources: &[String], rules: &Rules) -> Plan {
     let mut rule_problem = None;
@@ -187,15 +228,8 @@ fn validate(items: Vec<PlanItem>) -> Vec<PlanItem> {
                 return item;
             }
             let name = &item.new_name;
-            let trimmed = name.trim();
-            item.problem = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-                Some("名稱不能空白")
-            } else if name.chars().any(|c| INVALID_CHARS.contains(&c) || (c as u32) < 32) {
-                Some("含有不允許的字元")
-            } else if name.ends_with('.') || name.ends_with(' ') {
-                Some("名稱結尾不能是句點或空白")
-            } else if is_reserved_device_name(name) {
-                Some("是 Windows 保留的裝置名稱")
+            item.problem = if let Some(problem) = name_problem(name) {
+                Some(problem)
             } else if new_counts[&path_key(&item.new_path())] > 1 {
                 Some("與其他新名稱重複")
             } else if item.changed()
@@ -228,7 +262,7 @@ pub fn undo(journal: &Journal) -> io::Result<()> {
     execute(journal.applied.iter().map(|i| (i.new_path(), i.old_path())).collect())
 }
 
-fn execute(moves: Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
+pub(crate) fn execute(moves: Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
     let mut staged: Vec<(PathBuf, &PathBuf, &PathBuf)> = Vec::new();
     let mut finished: Vec<(PathBuf, &PathBuf, &PathBuf)> = Vec::new();
 
@@ -390,6 +424,31 @@ mod tests {
         undo(&journal).unwrap();
         assert_eq!(fs::read_to_string(tmp.path().join("a.txt")).unwrap(), "a.txt");
         assert_eq!(fs::read_to_string(tmp.path().join("b.txt")).unwrap(), "b.txt");
+    }
+
+    #[test]
+    fn single_rename_validates_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        files(tmp.path(), &["a.txt", "b.txt"]);
+        let a = tmp.path().join("a.txt");
+        for bad in ["", "  ", "x?.txt", "c:d", "con.txt", "LPT1", "trail.", "trail "] {
+            let err = rename_one(&a, bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert_eq!(rename_one(&a, "b.txt").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(rename_one(&a, "a.txt").unwrap().is_none());
+
+        let done = rename_one(&a, "新名稱.txt").unwrap().unwrap();
+        assert_eq!(done.old_name, "a.txt");
+        assert_eq!(fs::read_to_string(tmp.path().join("新名稱.txt")).unwrap(), "a.txt");
+        assert!(!a.exists());
+
+        // 只改大小寫
+        let done = rename_one(&tmp.path().join("b.txt"), "B.txt").unwrap().unwrap();
+        assert_eq!(done.new_name, "B.txt");
+        let names: Vec<_> = fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(names.contains(&"B.txt".to_string()), "{names:?}");
+        assert!(rename_one(&tmp.path().join("missing"), "x").is_err());
     }
 
     #[test]

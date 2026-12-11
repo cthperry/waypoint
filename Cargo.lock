@@ -2539,6 +2539,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "time",
+ "trash",
  "uuid",
  "windows-sys 0.61.2",
  "zip",
@@ -2554,7 +2555,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
- "trash",
 ]
 
 [[package]]
