@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  defaultSort,
   type ConflictPolicy,
-  type RenameJournal,
   type RenameRules,
   type SessionSnapshot,
   type Side,
+  type SortSpec,
   type TransferKind,
+  type TransferOutcome,
 } from "./api";
 import { CompareBar } from "./components/CompareBar";
 import { ConflictDialog } from "./components/ConflictDialog";
@@ -17,6 +19,7 @@ import { extractToOther } from "./components/archiveActions";
 import { RenameDialog } from "./components/RenameDialog";
 import { ToolsStatus } from "./components/ToolsStatus";
 import { useDualPaneTools } from "./components/useDualPaneTools";
+import { useFileOps } from "./components/useFileOps";
 import { SearchPanel } from "./components/SearchPanel";
 import { samePath } from "./lib/navigator";
 
@@ -25,10 +28,18 @@ interface Tab {
   left: string;
   right: string;
   active: Side;
+  leftSort: SortSpec;
+  rightSort: SortSpec;
 }
 
 let nextId = 1;
-const newTab = (left: string, right: string, active: Side = "left"): Tab => ({ id: nextId++, left, right, active });
+const newTab = (
+  left: string,
+  right: string,
+  active: Side = "left",
+  leftSort: SortSpec = defaultSort,
+  rightSort: SortSpec = defaultSort,
+): Tab => ({ id: nextId++, left, right, active, leftSort, rightSort });
 const other = (side: Side): Side => (side === "left" ? "right" : "left");
 
 function folderName(path: string) {
@@ -48,7 +59,6 @@ export function App() {
   const [selected, setSelected] = useState(0);
   const [job, setJob] = useState<string>("就緒");
   const [busy, setBusy] = useState(false);
-  const [journal, setJournal] = useState<RenameJournal | null>(null);
   const [modal, setModal] = useState<Modal>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const panes = useRef(new Map<string, PaneHandle>());
@@ -75,7 +85,7 @@ export function App() {
         session = null;
       }
       if (session && session.tabs.length > 0) {
-        setTabs(session.tabs.map((t) => newTab(t.left, t.right, t.active)));
+        setTabs(session.tabs.map((t) => newTab(t.left, t.right, t.active, t.leftSort ?? defaultSort, t.rightSort ?? defaultSort)));
         setSelected(session.selected);
       } else {
         setTabs([newTab(defaults.current.home, defaults.current.downloads)]);
@@ -88,7 +98,10 @@ export function App() {
     if (!tabs) return;
     const timer = setTimeout(() => {
       api
-        .saveSession({ tabs: tabs.map(({ left, right, active }) => ({ left, right, active })), selected })
+        .saveSession({
+          tabs: tabs.map(({ left, right, active, leftSort, rightSort }) => ({ left, right, active, leftSort, rightSort })),
+          selected,
+        })
         .catch(() => {});
     }, 400);
     return () => clearTimeout(timer);
@@ -129,7 +142,9 @@ export function App() {
   const addTab = useCallback(() => {
     if (!tabs) return;
     const base = tabs[selected];
-    const created = base ? newTab(base.left, base.right, base.active) : newTab(defaults.current.home, defaults.current.downloads);
+    const created = base
+      ? newTab(base.left, base.right, base.active, base.leftSort, base.rightSort)
+      : newTab(defaults.current.home, defaults.current.downloads);
     setTabs([...tabs, created]);
     setSelected(tabs.length);
   }, [tabs, selected]);
@@ -174,6 +189,61 @@ export function App() {
       }),
     );
 
+  /** 在狀態列顯示進度與「取消」按鈕執行一個背景作業（複製、移動、刪除共用）。 */
+  const runJob = async <T,>(label: string, work: (id: number) => Promise<T>): Promise<T> => {
+    const id = ++transferSeq.current;
+    activeTransfer.current = { id, label };
+    setBusy(true);
+    setJob(`${label}中…`);
+    try {
+      return await work(id);
+    } finally {
+      activeTransfer.current = null;
+      setBusy(false);
+    }
+  };
+
+  /** 複製或移動：同名時詢問、顯示進度與結果。取消或失敗時回傳 null。 */
+  const transferPaths = async (
+    kind: TransferKind,
+    sources: string[],
+    destination: string,
+    focus: PaneHandle,
+  ): Promise<TransferOutcome | null> => {
+    const label = kind === "copy" ? "複製" : "移動";
+    let policy: ConflictPolicy = "keepBoth";
+    const verify = kind === "copy" && tools.verifyCopies;
+    try {
+      const conflicts = await api.countConflicts({ kind, sources, destination, policy });
+      if (conflicts > 0) {
+        const chosen = await askConflict(conflicts, folderName(destination));
+        // 對話框關閉後焦點回到清單，鍵盤才能繼續操作。
+        focus.focus();
+        if (!chosen) return null;
+        policy = chosen;
+      }
+    } catch (e) {
+      setJob(`無法${label}：${(e as Error).message}`);
+      return null;
+    }
+
+    try {
+      const result = await runJob(label, (id) => api.runTransfer(id, { kind, sources, destination, policy, verify }));
+      let summary = `已${label}：成功 ${result.succeeded}`;
+      if (verify && result.verified) summary += `（已驗證 ${result.verified}）`;
+      if (result.skipped > 0) summary += `，略過 ${result.skipped}`;
+      if (result.errors.length > 0) summary += `，失敗 ${result.errors.length}（${result.errors[0]}）`;
+      if (result.cancelled) summary += "，其餘已取消";
+      setJob(summary);
+      return result;
+    } catch (e) {
+      setJob(`${label}失敗：${(e as Error).message}`);
+      return null;
+    } finally {
+      ops.syncJournal();
+    }
+  };
+
   const transfer = async (kind: TransferKind, source: PaneHandle, target: PaneHandle) => {
     const sources = source.selectedPaths();
     if (sources.length === 0) {
@@ -185,63 +255,11 @@ export function App() {
       source.showStatus("兩側是同一個資料夾，不需要移動");
       return;
     }
-    const label = kind === "copy" ? "複製" : "移動";
-    let policy: ConflictPolicy = "keepBoth";
-    const verify = kind === "copy" && tools.verifyCopies;
-    try {
-      const conflicts = await api.countConflicts({ kind, sources, destination, policy });
-      if (conflicts > 0) {
-        const chosen = await askConflict(conflicts, folderName(destination));
-        // 對話框關閉後焦點回到來源清單，鍵盤才能繼續操作。
-        source.focus();
-        if (!chosen) return;
-        policy = chosen;
-      }
-    } catch (e) {
-      setJob(`無法${label}：${(e as Error).message}`);
-      return;
-    }
-
-    const id = ++transferSeq.current;
-    activeTransfer.current = { id, label };
-    setBusy(true);
-    setJob(`${label}中…`);
-    try {
-      const result = await api.runTransfer(id, { kind, sources, destination, policy, verify });
-      let summary = `已${label}：成功 ${result.succeeded}`;
-      if (verify && result.verified) summary += `（已驗證 ${result.verified}）`;
-      if (result.skipped > 0) summary += `，略過 ${result.skipped}`;
-      if (result.errors.length > 0) summary += `，失敗 ${result.errors.length}（${result.errors[0]}）`;
-      if (result.cancelled) summary += "，其餘已取消";
-      setJob(summary);
-    } catch (e) {
-      setJob(`${label}失敗：${(e as Error).message}`);
-    } finally {
-      activeTransfer.current = null;
-      setBusy(false);
-      await Promise.all([source.refresh(), target.refresh()]);
-    }
-  };
-
-  const remove = async (source: PaneHandle, target: PaneHandle) => {
-    const paths = source.selectedPaths();
-    if (paths.length === 0) {
-      source.showStatus("請先選取要刪除的項目");
-      return;
-    }
-    setJob(`正在把 ${paths.length} 個項目移到資源回收筒…`);
-    try {
-      const errors = await api.deleteToTrash(paths);
-      setJob(
-        errors.length === 0
-          ? `已把 ${paths.length} 個項目移到資源回收筒`
-          : `有 ${errors.length} 個項目無法刪除（${errors[0]}）`,
-      );
-    } catch (e) {
-      setJob(`刪除失敗：${(e as Error).message}`);
-    }
+    await transferPaths(kind, sources, destination, source);
     await Promise.all([source.refresh(), target.refresh()]);
   };
+
+  const ops = useFileOps({ setJob, runJob, transferPaths, refreshFolders });
 
   const openRename = (source: PaneHandle, target: PaneHandle) => {
     const chosen = source.selectedPaths();
@@ -261,28 +279,13 @@ export function App() {
     setModal(null);
     try {
       const done = await api.applyRename(sources, rules);
-      setJournal(done);
       setJob(`已改名 ${done.applied.length} 個項目（Ctrl+Z 可復原）`);
     } catch (e) {
       setJob(`改名失敗，已全部還原：${(e as Error).message}`);
     }
+    ops.syncJournal();
     await Promise.all([source.refresh(), target.refresh()]);
     source.focus();
-  };
-
-  const undoRename = async () => {
-    if (!journal) {
-      setJob("沒有可以復原的改名");
-      return;
-    }
-    try {
-      await api.undoRename(journal);
-      setJob(`已復原 ${journal.applied.length} 個項目的名稱`);
-      setJournal(null);
-    } catch (e) {
-      setJob(`復原失敗：${(e as Error).message}`);
-    }
-    await refreshFolders([...new Set(journal.applied.map((i) => i.directory))]);
   };
 
   const onCommand = (t: Tab, side: Side, command: PaneCommand) => {
@@ -298,11 +301,23 @@ export function App() {
       case "move":
         return void transfer("move", source, target);
       case "delete":
-        return void remove(source, target);
+        return ops.trash(source);
+      case "deletePermanently":
+        return ops.askPermanentDelete(source);
       case "rename":
         return openRename(source, target);
-      case "undoRename":
-        return void undoRename();
+      case "undo":
+        return ops.undo();
+      case "redo":
+        return ops.redo();
+      case "clipCopy":
+        return ops.copyToClipboard(source);
+      case "clipCut":
+        return ops.cutToClipboard(source);
+      case "paste":
+        return ops.paste(source);
+      case "newFolder":
+        return ops.newFolder(source);
       case "extract":
         return void extractToOther(source, target, setJob);
       case "hash": {
@@ -418,6 +433,13 @@ export function App() {
                 }}
                 onCommand={(command) => onCommand(t, side, command)}
                 onCursorChange={(path) => onCursorChange(t, side, path)}
+                cutKeys={ops.cutKeys}
+                initialSort={side === "left" ? t.leftSort : t.rightSort}
+                onSortChange={(sort) => updateTab(t.id, side === "left" ? { leftSort: sort } : { rightSort: sort })}
+                onInlineRename={(path, name) => {
+                  const handle = pane(t, side);
+                  return handle ? ops.renameInline(handle, path, name) : Promise.reject(new Error("窗格已關閉"));
+                }}
               />
             ))}
           </div>
@@ -441,9 +463,14 @@ export function App() {
             取消
           </button>
         )}
-        {journal && (
-          <button onClick={() => void undoRename()} title="Ctrl+Z">
-            復原改名
+        {ops.journal.undo && (
+          <button className="undo-button" onClick={() => (ops.undo(), pane(tab, tab.active)?.focus())} title={`復原：${ops.journal.undo}（Ctrl+Z）`}>
+            復原
+          </button>
+        )}
+        {ops.journal.redo && (
+          <button className="redo-button" onClick={() => (ops.redo(), pane(tab, tab.active)?.focus())} title={`重做：${ops.journal.redo}（Ctrl+Y）`}>
+            重做
           </button>
         )}
         <button onClick={() => setPreviewPanel((v) => !v)} title="顯示或隱藏預覽窗格（Ctrl+P）">
@@ -457,7 +484,7 @@ export function App() {
           verifyCopies={tools.verifyCopies}
           onToggleVerify={tools.setVerifyCopies}
         />
-        <span className="hints">Ctrl+E 搜尋・Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格</span>
+        <span className="hints">Ctrl+E 搜尋・Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Ctrl+Z 復原・Tab 切換窗格</span>
       </footer>
 
       <SearchPanel
@@ -488,6 +515,7 @@ export function App() {
           }}
         />
       )}
+      {ops.dialogs}
       {modal?.kind === "hash" && (
         <HashDialog
           paths={modal.paths}

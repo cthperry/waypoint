@@ -149,7 +149,18 @@
         modified: c.modified,
       }))
       .sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : collator.compare(a.name, b.name)));
-    return { path: full, parent: parentOf(full), crumbs: crumbs(full), entries };
+    // 和 Rust 端一樣回傳精簡格式：各欄位分開成陣列，路徑由資料夾路徑加名稱組成。
+    return {
+      path: full,
+      parent: parentOf(full),
+      crumbs: crumbs(full),
+      archive: null,
+      sep: "\\",
+      names: entries.map((e) => e.name),
+      flags: entries.map((e) => (e.isDir ? 1 : 0) | (e.isLink ? 2 : 0) | (e.hidden ? 4 : 0)),
+      sizes: entries.map((e) => e.size),
+      modified: entries.map((e) => e.modified),
+    };
   }
 
   function clone(node) {
@@ -195,6 +206,7 @@
     const run = async () => {
       cancelRequested = false;
       const outcome = { succeeded: 0, skipped: 0, errors: [], cancelled: false };
+      const placed = [];
       const dest = normalize(job.destination);
       const total = job.sources.length;
       for (let done = 0; done < total; done++) {
@@ -226,20 +238,26 @@
           continue;
         }
         let targetName = name;
+        let replaced = false;
         if (dir.children.has(key(name))) {
           if (sameSpot || job.policy === "keepBoth") targetName = uniqueName(dir, name, node.isDir);
           else if (job.policy === "skip") {
             outcome.skipped++;
             continue;
-          } else dir.children.delete(key(name));
+          } else {
+            dir.children.delete(key(name));
+            replaced = true;
+          }
         }
-        const placed = job.kind === "copy" ? clone(node) : node;
+        const item = job.kind === "copy" ? clone(node) : node;
         if (job.kind === "move") detach(src);
-        placed.name = targetName;
-        dir.children.set(key(targetName), placed);
+        item.name = targetName;
+        dir.children.set(key(targetName), item);
         outcome.succeeded++;
+        placed.push({ source: src, target: join(dest, targetName), replaced });
       }
       emit("transfer-progress", { id, progress: { done: total, total, current: null } });
+      journal.recordTransfer(job.kind, placed);
       return outcome;
     };
     const result = queue.then(run);
@@ -332,27 +350,251 @@
     if (!plan.canApply) throw "改名計畫有問題或沒有變更，不能套用。";
     const applied = plan.items.filter((i) => i.oldName !== i.newName);
     executeRenames(applied.map((i) => [join(i.directory, i.oldName), join(i.directory, i.newName)]));
+    journal.record(
+      applied.length === 1 ? `改名「${applied[0].oldName}」→「${applied[0].newName}」` : `批次改名 ${applied.length} 個項目`,
+      "rename",
+      applied.map((i) => step(join(i.directory, i.oldName), join(i.directory, i.newName))),
+    );
     return { applied };
   }
 
-  function undoRename({ journal }) {
-    executeRenames(journal.applied.map((i) => [join(i.directory, i.newName), join(i.directory, i.oldName)]));
+  // ---- 檔名規則、剪貼簿、新增資料夾、改名、刪除（依 crates/core 的行為） ----
+  function nameProblem(name) {
+    const t = name.trim();
+    if (!t || t === "." || t === "..") return "名稱不能空白";
+    if (INVALID.test(name)) return "含有不允許的字元";
+    if (name.endsWith(".") || name.endsWith(" ")) return "名稱結尾不能是句點或空白";
+    if (reservedName(name)) return "是 Windows 保留的裝置名稱";
     return null;
   }
 
-  function deleteToTrash({ paths }) {
-    const errors = [];
-    for (const p of paths) {
-      const full = normalize(p);
+  function renameItem({ path, newName }) {
+    const full = normalize(path);
+    const oldName = baseName(full);
+    if (!lookup(full)) throw `找不到「${oldName}」，可能已被移動或刪除。`;
+    if (newName === oldName) return full;
+    const problem = nameProblem(newName);
+    if (problem) throw newName.trim() ? `${problem}：「${newName}」` : problem;
+    const target = join(parentOf(full), newName);
+    if (key(target) !== key(full) && lookup(target)) throw `已有名為「${newName}」的項目。`;
+    executeRenames([[full, target]]);
+    journal.record(`改名「${oldName}」→「${newName}」`, "rename", [step(full, target)]);
+    return target;
+  }
+
+  function createFolder({ dir }) {
+    const full = normalize(dir);
+    const node = lookup(full);
+    if (!node || !node.isDir) throw "無法建立資料夾：目前的資料夾已不存在。";
+    materialize(node);
+    let name = "新增資料夾";
+    for (let n = 2; node.children.has(key(name)); n++) name = `新增資料夾 (${n})`;
+    add(full, mkdir(name));
+    const path = join(full, name);
+    journal.record(`新增資料夾「${name}」`, "newFolder", [step(path, path)]);
+    return path;
+  }
+
+  function trashNode(full) {
+    const node = lookup(full);
+    detach(full);
+    state.trash.push(full);
+    state.bin.push({ path: full, node });
+  }
+
+  async function deleteToTrash({ id, paths }) {
+    const out = { trashed: [], errors: [], cancelled: false };
+    cancelRequested = false;
+    const total = paths.length;
+    for (let i = 0; i < total; i++) {
+      if (cancelRequested) {
+        out.cancelled = true;
+        break;
+      }
+      const full = normalize(paths[i]);
+      emit("transfer-progress", { id, progress: { done: i, total, current: baseName(full) } });
+      if (state.deleteDelay) await sleep(state.deleteDelay);
       if (!lookup(full)) {
-        errors.push(`${baseName(full)}：找不到項目`);
+        out.errors.push(`${baseName(full)}：找不到項目`);
         continue;
       }
-      detach(full);
-      state.trash.push(full);
+      trashNode(full);
+      out.trashed.push(full);
     }
-    return errors;
+    emit("transfer-progress", { id, progress: { done: total, total, current: null } });
+    if (out.trashed.length) journal.record(describe("刪除", out.trashed), "trash", out.trashed.map((p) => ({ from: p, to: p, stamp: null })));
+    return out;
   }
+
+  /** 項目底下（含自己）被鎖住的路徑。 */
+  function lockedInside(full) {
+    return Object.keys(state.locked).find((p) => isInside(p, full)) || null;
+  }
+
+  async function deletePermanently({ id, paths }) {
+    const out = { deleted: 0, failure: null, remaining: [], cancelled: false };
+    cancelRequested = false;
+    const total = paths.length;
+    for (let i = 0; i < total; i++) {
+      if (cancelRequested) {
+        out.cancelled = true;
+        out.remaining = paths.slice(i);
+        break;
+      }
+      const full = normalize(paths[i]);
+      emit("transfer-progress", { id, progress: { done: i, total, current: baseName(full) } });
+      if (state.deleteDelay) await sleep(state.deleteDelay);
+      const locked = lockedInside(full);
+      if (locked) {
+        out.failure = { item: paths[i], path: locked, error: "另一個程式正在使用此檔案，程序無法存取。 (os error 32)", holders: state.locked[locked] };
+        out.remaining = paths.slice(i + 1);
+        break;
+      }
+      if (lookup(full)) {
+        detach(full);
+        state.purged.push(full);
+      }
+      out.deleted++;
+    }
+    emit("transfer-progress", { id, progress: { done: total, total, current: null } });
+    return out;
+  }
+
+  function measureItems({ paths }) {
+    const m = { files: 0, folders: 0, bytes: 0 };
+    const walk = (node) => {
+      if (node.isDir) {
+        m.folders++;
+        materialize(node);
+        for (const c of node.children.values()) walk(c);
+      } else {
+        m.files++;
+        m.bytes += node.size || 0;
+      }
+    };
+    for (const p of paths) {
+      const node = lookup(p);
+      if (node) walk(node);
+    }
+    return m;
+  }
+
+  // ---- 復原／重做紀錄（依 crates/core/src/undo.rs） ----
+  const stampOf = (path) => {
+    const node = lookup(path);
+    // 資料夾只確認還是資料夾（和 Rust 端相同）。
+    return node ? (node.isDir ? "dir" : `${node.size}:${node.modified}`) : null;
+  };
+  const step = (from, to) => ({ from, to, stamp: stampOf(to) });
+  const describe = (verb, paths) => (paths.length === 1 ? `${verb}「${baseName(paths[0])}」` : `${verb} ${paths.length} 個項目`);
+  class Refused extends Error {
+    constructor(message, dropped) {
+      super(message);
+      this.dropped = dropped;
+    }
+  }
+  function moveNode(from, to) {
+    const node = lookup(from);
+    detach(from);
+    node.name = baseName(to);
+    lookup(parentOf(to)).children.set(key(node.name), node);
+  }
+  function unchanged(path, stamp, what) {
+    const now = stampOf(path);
+    if (now === null) throw new Refused(`「${baseName(path)}」已不存在`, true);
+    if (now !== stamp) throw new Refused(`「${baseName(path)}」在${what}之後已被修改`, true);
+  }
+  function free(path, except) {
+    if (lookup(path) && !except.some((p) => key(p) === key(path))) throw new Refused(`「${baseName(path)}」的位置已有同名項目`, true);
+  }
+  function restoreFromBin(path) {
+    const i = state.bin.map((b) => key(b.path)).lastIndexOf(key(path));
+    if (i < 0) throw new Refused(`在資源回收筒找不到「${baseName(path)}」，可能已被清除或還原。`, false);
+    const [{ node }] = state.bin.splice(i, 1);
+    lookup(parentOf(path)).children.set(key(node.name), node);
+  }
+  const folders = (entry) => [...new Set(entry.steps.flatMap((s) => [parentOf(s.from), parentOf(s.to)]))];
+
+  const journal = {
+    undo: [],
+    redo: [],
+    state() {
+      return { undo: this.undo.at(-1)?.label ?? null, redo: this.redo.at(-1)?.label ?? null };
+    },
+    record(label, kind, steps) {
+      this.undo.push({ label, kind, steps });
+      this.redo = [];
+    },
+    recordTransfer(kind, placed) {
+      if (!placed.length) return;
+      const label = describe(kind === "copy" ? "複製" : "移動", placed.map((p) => p.target));
+      if (placed.some((p) => p.replaced)) return this.record(label, "irreversible", []);
+      this.record(label, kind, placed.map((p) => step(p.source, p.target)));
+    },
+    revert(e) {
+      const s = e.steps;
+      if (e.kind === "irreversible") throw new Refused("這次作業覆蓋了既有項目，舊的內容已無法找回", true);
+      if (e.kind === "copy") {
+        s.forEach((x) => unchanged(x.to, x.stamp, "複製"));
+        s.forEach((x) => trashNode(x.to));
+      } else if (e.kind === "move" || e.kind === "rename") {
+        s.forEach((x) => unchanged(x.to, x.stamp, e.kind === "move" ? "移動" : "改名"));
+        s.forEach((x) => free(x.from, s.map((o) => o.to)));
+        s.forEach((x) => moveNode(x.to, x.from));
+        s.forEach((x) => (x.stamp = stampOf(x.from)));
+      } else if (e.kind === "newFolder") {
+        unchanged(s[0].to, s[0].stamp, "建立");
+        if (lookup(s[0].to).children.size) throw new Refused(`「${baseName(s[0].to)}」裡面已有內容`, true);
+        detach(s[0].to);
+      } else if (e.kind === "trash") {
+        s.forEach((x) => free(x.from, []));
+        s.forEach((x) => restoreFromBin(x.from));
+        s.forEach((x) => (x.stamp = stampOf(x.from)));
+      }
+    },
+    replay(e) {
+      const s = e.steps;
+      if (e.kind === "irreversible") throw new Refused("這次作業覆蓋了既有項目，舊的內容已無法找回", true);
+      if (e.kind === "copy") {
+        s.forEach((x) => {
+          if (!lookup(x.from)) throw new Refused(`來源「${baseName(x.from)}」已不存在`, true);
+          free(x.to, []);
+        });
+        s.forEach((x) => {
+          const copy = clone(lookup(x.from));
+          copy.name = baseName(x.to);
+          lookup(parentOf(x.to)).children.set(key(copy.name), copy);
+          x.stamp = stampOf(x.to);
+        });
+      } else if (e.kind === "move" || e.kind === "rename") {
+        s.forEach((x) => unchanged(x.from, x.stamp, "復原"));
+        s.forEach((x) => free(x.to, s.map((o) => o.from)));
+        s.forEach((x) => moveNode(x.from, x.to));
+        s.forEach((x) => (x.stamp = stampOf(x.to)));
+      } else if (e.kind === "newFolder") {
+        free(s[0].to, []);
+        add(parentOf(s[0].to), mkdir(baseName(s[0].to)));
+        s[0].stamp = stampOf(s[0].to);
+      } else if (e.kind === "trash") {
+        s.forEach((x) => unchanged(x.from, x.stamp, "還原"));
+        s.forEach((x) => trashNode(x.from));
+      }
+    },
+    step(fromStack, toStack, apply, verb) {
+      const empty = verb === "復原" ? "沒有可以復原的作業" : "沒有可以重做的作業";
+      const entry = fromStack.pop();
+      if (!entry) return { label: null, folders: [], error: empty, state: this.state() };
+      try {
+        apply.call(this, entry);
+        toStack.push(entry);
+        return { label: entry.label, folders: folders(entry), error: null, state: this.state() };
+      } catch (e) {
+        if (!(e instanceof Refused)) throw e;
+        if (!e.dropped) fromStack.push(entry);
+        return { label: null, folders: [], error: `無法${verb}「${entry.label}」：${e.message}`, state: this.state() };
+      }
+    },
+  };
 
   function searchStatus() {
     return { building: false, current: null, scanned: 100, pending: [], roots: [{ path: "C:\\", entries: 100, method: "walk", millis: 5, memoryMb: 1 }], total: 100 };
@@ -366,6 +608,12 @@
     opened: [],
     revealed: [],
     trash: [],
+    bin: [],
+    purged: [],
+    clipboard: null,
+    // 鎖住的檔案（路徑 → 正在使用的程式），測試永久刪除失敗用。
+    locked: {},
+    deleteDelay: config.deleteDelay ?? 0,
     transferDelay: config.transferDelay ?? 20,
     listDelay: config.listDelay ?? 0,
   };
@@ -409,8 +657,24 @@
     },
     plan_rename: planRename,
     apply_rename: applyRename,
-    undo_rename: undoRename,
     delete_to_trash: deleteToTrash,
+    delete_permanently: deletePermanently,
+    measure_items: measureItems,
+    create_folder: createFolder,
+    rename_item: renameItem,
+    clipboard_write: ({ files }) => {
+      state.clipboard = files;
+      return null;
+    },
+    clipboard_read: () => state.clipboard,
+    clipboard_clear_cut: ({ paths }) => {
+      const c = state.clipboard;
+      if (c && c.cut && JSON.stringify(c.paths) === JSON.stringify(paths)) state.clipboard = null;
+      return null;
+    },
+    journal_state: () => journal.state(),
+    undo_last: () => journal.step(journal.undo, journal.redo, journal.revert, "復原"),
+    redo_last: () => journal.step(journal.redo, journal.undo, journal.replay, "重做"),
     open_item: ({ path }) => {
       state.opened.push(path);
       return null;
@@ -500,6 +764,12 @@
       return [...n.children.values()].map((c) => c.name).sort(collator.compare);
     },
     addFile: (dir, name, size) => add(dir, mkfile(name, size)),
+    /** 模擬其他程式修改了檔案（大小與修改時間都變）。 */
+    touch: (p) => {
+      const node = lookup(p);
+      node.size = (node.size || 0) + 1;
+      node.modified += 1000;
+    },
     listenerCount: (event) => (listeners.get(event) || []).length,
   };
 })();

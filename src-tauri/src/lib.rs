@@ -1,12 +1,13 @@
 //! 介面與核心之間的指令。所有檔案系統工作都在背景執行緒做，畫面不會卡住。
 
 mod compare_cmd;
+mod fileops_cmd;
 mod preview_cmd;
 mod search_cmd;
 
 use perry_core::{archive, drives, listing, paths, rename, session, transfer};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -15,10 +16,10 @@ use tauri_plugin_opener::OpenerExt;
 type CmdResult<T> = Result<T, String>;
 
 #[derive(Default)]
-struct Transfers {
+pub(crate) struct Transfers {
     /// 一次只跑一個複製／移動作業，其他的排隊。
-    queue: Mutex<()>,
-    cancel: Arc<AtomicBool>,
+    pub(crate) queue: Mutex<()>,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
@@ -57,10 +58,10 @@ async fn list_drives() -> CmdResult<Vec<drives::Drive>> {
     blocking(drives::list).await
 }
 
-/// 列出資料夾。輸入可以含 %VAR%、~ 或引號。
+/// 列出資料夾。輸入可以含 %VAR%、~ 或引號。用精簡的欄位陣列格式回傳，大型資料夾傳得快。
 #[tauri::command]
-async fn list_dir(path: String, show_hidden: bool) -> CmdResult<listing::Listing> {
-    blocking(move || listing::list(&paths::expand_input(&path), show_hidden).map_err(|e| e.to_string())).await?
+async fn list_dir(path: String, show_hidden: bool) -> CmdResult<listing::CompactListing> {
+    blocking(move || listing::list(&paths::expand_input(&path), show_hidden).map(listing::CompactListing::from).map_err(|e| e.to_string())).await?
 }
 
 #[tauri::command]
@@ -91,8 +92,15 @@ struct TransferEvent {
 }
 
 #[tauri::command]
-async fn run_transfer(app: AppHandle, state: State<'_, Arc<Transfers>>, id: u64, job: transfer::Job) -> CmdResult<transfer::Outcome> {
+async fn run_transfer(
+    app: AppHandle,
+    state: State<'_, Arc<Transfers>>,
+    ops: State<'_, fileops_cmd::Ops>,
+    id: u64,
+    job: transfer::Job,
+) -> CmdResult<transfer::Outcome> {
     let transfers = state.inner().clone();
+    let ops = ops.inner().clone();
     blocking(move || {
         let _turn = transfers.queue.lock().unwrap_or_else(|e| e.into_inner());
         transfers.cancel.store(false, Ordering::Relaxed);
@@ -102,7 +110,11 @@ async fn run_transfer(app: AppHandle, state: State<'_, Arc<Transfers>>, id: u64,
         // 來源在壓縮檔內時改成解壓縮；放進壓縮檔或從壓縮檔移出則拒絕。
         match archive::classify(&job)? {
             true => Ok(archive::run(&job, report, &transfers.cancel)),
-            false => Ok(transfer::run(&job, report, &transfers.cancel)),
+            false => {
+                let outcome = transfer::run(&job, report, &transfers.cancel);
+                ops.journal().record_transfer(job.kind, &outcome.placed);
+                Ok(outcome)
+            }
         }
     })
     .await?
@@ -118,37 +130,17 @@ async fn plan_rename(sources: Vec<String>, rules: rename::Rules) -> CmdResult<re
     blocking(move || rename::plan(&sources, &rules)).await
 }
 
-/// 依規則重新計算再套用，不信任介面端傳回的計畫。
+/// 依規則重新計算再套用，不信任介面端傳回的計畫。完成後記入復原紀錄（Ctrl+Z）。
 #[tauri::command]
-async fn apply_rename(sources: Vec<String>, rules: rename::Rules) -> CmdResult<rename::Journal> {
+async fn apply_rename(ops: State<'_, fileops_cmd::Ops>, sources: Vec<String>, rules: rename::Rules) -> CmdResult<rename::Journal> {
     preview_cmd::reject_inside_archive(&sources)?;
-    blocking(move || rename::apply(&rename::plan(&sources, &rules)).map_err(|e| e.to_string())).await?
-}
-
-#[tauri::command]
-async fn undo_rename(journal: rename::Journal) -> CmdResult<()> {
-    blocking(move || rename::undo(&journal).map_err(|e| e.to_string())).await?
-}
-
-/// 移到資源回收筒；回傳無法刪除的項目與原因。
-#[tauri::command]
-async fn delete_to_trash(paths: Vec<String>) -> CmdResult<Vec<String>> {
-    preview_cmd::reject_inside_archive(&paths)?;
+    let ops = ops.inner().clone();
     blocking(move || {
-        if trash::delete_all(&paths).is_ok() {
-            return Vec::new();
-        }
-        paths
-            .iter()
-            .filter(|p| Path::new(p).exists())
-            .filter_map(|p| trash::delete(p).err().map(|e| format!("{}：{e}", display(p))))
-            .collect()
+        let done = rename::apply(&rename::plan(&sources, &rules)).map_err(|e| e.to_string())?;
+        ops.journal().record_rename(&done.applied);
+        Ok(done)
     })
-    .await
-}
-
-fn display(path: &str) -> String {
-    paths::display_name(Path::new(path))
+    .await?
 }
 
 #[tauri::command]
@@ -166,6 +158,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::new(Transfers::default()))
+        .manage(fileops_cmd::Ops::default())
         .manage(Arc::new(compare_cmd::Tasks::default()))
         .manage(search_cmd::SearchState::default())
         .invoke_handler(tauri::generate_handler![
@@ -179,8 +172,17 @@ pub fn run() {
             cancel_transfers,
             plan_rename,
             apply_rename,
-            undo_rename,
-            delete_to_trash,
+            fileops_cmd::delete_to_trash,
+            fileops_cmd::delete_permanently,
+            fileops_cmd::measure_items,
+            fileops_cmd::create_folder,
+            fileops_cmd::rename_item,
+            fileops_cmd::clipboard_write,
+            fileops_cmd::clipboard_read,
+            fileops_cmd::clipboard_clear_cut,
+            fileops_cmd::journal_state,
+            fileops_cmd::undo_last,
+            fileops_cmd::redo_last,
             open_item,
             reveal_item,
             preview_cmd::preview_item,
