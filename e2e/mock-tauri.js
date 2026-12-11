@@ -354,8 +354,30 @@
     return errors;
   }
 
+  // 模擬啟動時已從存檔載入的索引（2026/12/10 14:32 建立，資料夾監看即時更新中）。
+  let searchState = {
+    building: false,
+    loading: false,
+    current: null,
+    scanned: 100,
+    pending: [],
+    roots: [{ path: "C:\\", entries: 100, method: "walk", millis: 5, memoryMb: 1, builtAt: new Date(2026, 11, 10, 14, 32).getTime(), loaded: true, live: "watch", refreshing: false, scanned: 0 }],
+    total: 100,
+    changes: 0,
+  };
   function searchStatus() {
-    return { building: false, current: null, scanned: 100, pending: [], roots: [{ path: "C:\\", entries: 100, method: "walk", millis: 5, memoryMb: 1 }], total: 100 };
+    return searchState;
+  }
+
+  /** 資料夾底下所有檔案大小的總和；不存在時是 null（和索引沒涵蓋一樣）。 */
+  function folderSize({ path }) {
+    const node = lookup(path);
+    if (!node) return null;
+    if (!node.isDir) return node.size ?? 0;
+    materialize(node);
+    let sum = 0;
+    for (const child of node.children.values()) sum += folderSize({ path: `${normalize(path)}\\${child.name}` }) ?? 0;
+    return sum;
   }
 
   // ---- IPC 與事件 ----
@@ -365,6 +387,10 @@
     savedSessions: [],
     opened: [],
     revealed: [],
+    searchOpened: [],
+    get searchRoot() {
+      return searchState.roots[0];
+    },
     trash: [],
     transferDelay: config.transferDelay ?? 20,
     listDelay: config.listDelay ?? 0,
@@ -422,6 +448,11 @@
     search_start: () => searchStatus(),
     search_status: () => searchStatus(),
     search_cancel: () => null,
+    search_record_open: ({ path }) => {
+      state.searchOpened.push(path);
+      return null;
+    },
+    folder_size_from_index: folderSize,
     search_query: ({ text }) => {
       const words = String(text).toLowerCase().split(/\s+/).filter(Boolean);
       const hits = [];
@@ -501,5 +532,10 @@
     },
     addFile: (dir, name, size) => add(dir, mkfile(name, size)),
     listenerCount: (event) => (listeners.get(event) || []).length,
+    /** 模擬背景索引狀態改變（例如即時更新套用了變更）。 */
+    setSearchStatus: (patch) => {
+      searchState = { ...searchState, ...patch };
+      emit("search-status", searchState);
+    },
   };
 })();

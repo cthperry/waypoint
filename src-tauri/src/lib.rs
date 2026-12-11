@@ -151,9 +151,12 @@ fn display(path: &str) -> String {
     paths::display_name(Path::new(path))
 }
 
+/// 用預設程式開啟；成功時記到搜尋的常用項目（常開的檔案搜尋時排前面）。
 #[tauri::command]
-fn open_item(app: AppHandle, path: String) -> CmdResult<()> {
-    app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
+fn open_item(app: AppHandle, search: State<'_, search_cmd::SearchState>, path: String) -> CmdResult<()> {
+    app.opener().open_path(&path, None::<&str>).map_err(|e| e.to_string())?;
+    search.record_open(&path);
+    Ok(())
 }
 
 #[tauri::command]
@@ -168,6 +171,11 @@ pub fn run() {
         .manage(Arc::new(Transfers::default()))
         .manage(Arc::new(compare_cmd::Tasks::default()))
         .manage(search_cmd::SearchState::default())
+        .setup(|app| {
+            // 程式一開就在背景載入（或建立）搜尋索引，不必等打開搜尋面板。
+            search_cmd::init(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             default_paths,
             list_drives,
@@ -193,7 +201,15 @@ pub fn run() {
             search_cmd::search_status,
             search_cmd::search_cancel,
             search_cmd::search_query,
+            search_cmd::search_record_open,
+            search_cmd::folder_size_from_index,
         ])
-        .run(tauri::generate_context!())
-        .expect("無法啟動 Perry檔案總管");
+        .build(tauri::generate_context!())
+        .expect("無法啟動 Perry檔案總管")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // 關閉前把有變更的搜尋索引存檔（平常最多每幾分鐘存一次）。
+                app.state::<search_cmd::SearchState>().save_all();
+            }
+        });
 }

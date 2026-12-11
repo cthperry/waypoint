@@ -319,10 +319,35 @@ appTest("Ctrl+E 搜尋：輸入關鍵字、Enter 跳到所在資料夾並選取�
   await expectPath(pane, `${HOME}\\Documents`);
   await eventually(async () => assert.deepEqual(await selectedNames(pane), ["budget.xlsx"]));
 
+  // 跳到所在資料夾也記成常用項目。
+  assert.deepEqual(await mock(page, () => window.__mock.state.searchOpened), [`${HOME}\\Documents\\budget.xlsx`]);
+
   await page.keyboard.press("Control+e");
   await panel.waitFor();
   await page.keyboard.press("Escape");
   await panel.waitFor({ state: "detached" });
+});
+
+appTest("搜尋面板：顯示已載入的索引，背景更新與即時變更時重新查詢", async (page) => {
+  await page.keyboard.press("Control+e");
+  const panel = page.locator(".search-panel");
+  await panel.waitFor();
+  const status = panel.locator(".search-index-status");
+  await eventually(async () => assert.equal(await status.textContent(), "已載入索引（建立於 2026/12/10 14:32）・共 100 筆（C:\\）・即時更新中"));
+  // 啟動時就開始索引：打開面板不必再要求建立。
+  assert.equal((await calls(page, "search_start")).length, 0);
+
+  await page.keyboard.type("budget");
+  await panel.locator(".search-row", { hasText: "budget.xlsx" }).waitFor();
+  const before = (await calls(page, "search_query")).length;
+  await mock(page, () =>
+    window.__mock.setSearchStatus({ roots: [{ ...window.__mock.state.searchRoot, refreshing: true, scanned: 4321 }] }),
+  );
+  await eventually(async () => assert.match(await status.textContent(), /背景更新中（已掃描 4,321 筆）$/));
+  // 即時更新套用了變更（changes 增加）：同樣的關鍵字自動重新查詢。
+  await mock(page, () => window.__mock.setSearchStatus({ changes: 1 }));
+  await eventually(async () => assert.equal((await calls(page, "search_query")).length, before + 1));
+  await page.keyboard.press("Escape");
 });
 
 appTest("切換磁碟：按鈕、Alt+F1、字母鍵跳轉、記住各磁碟最後的資料夾", async (page) => {

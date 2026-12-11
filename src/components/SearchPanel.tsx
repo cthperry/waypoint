@@ -72,8 +72,9 @@ export function SearchPanel({ open, activeFolder, onReveal, onClose }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // 邊打邊找；索引有新的位置完成時也重新查一次。
+  // 邊打邊找；索引有新的位置完成、或即時更新套用了變更時也重新查一次。
   const indexed = status?.total ?? 0;
+  const changes = status?.changes ?? 0;
   useEffect(() => {
     if (!open) return;
     const query = text.trim();
@@ -108,7 +109,7 @@ export function SearchPanel({ open, activeFolder, onReveal, onClose }: Props) {
       }
     }, DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [open, text, zhuyin, inFolder, scope, indexed]);
+  }, [open, text, zhuyin, inFolder, scope, indexed, changes]);
 
   if (!open) return null;
 
@@ -126,6 +127,8 @@ export function SearchPanel({ open, activeFolder, onReveal, onClose }: Props) {
 
   const reveal = (hit: SearchHit | undefined) => {
     if (!hit) return;
+    // 跳過去也算用過，常用的之後排前面（直接開啟的由 open_item 記錄）。
+    void searchApi.recordOpen(hit.path).catch(() => {});
     onReveal(hit);
   };
 
