@@ -4,7 +4,7 @@ mod compare_cmd;
 mod preview_cmd;
 mod search_cmd;
 
-use perry_core::{archive, drives, listing, paths, rename, session, transfer};
+use perry_core::{archive, drives, listing, paths, places, rename, session, transfer};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +55,12 @@ fn default_paths() -> DefaultPaths {
 #[tauri::command]
 async fn list_drives() -> CmdResult<Vec<drives::Drive>> {
     blocking(drives::list).await
+}
+
+/// 側邊欄的常用位置（桌面、文件、下載、圖片），只回傳存在的資料夾。
+#[tauri::command]
+async fn user_places() -> CmdResult<Vec<places::Place>> {
+    blocking(places::current_user_places).await
 }
 
 /// 列出資料夾。輸入可以含 %VAR%、~ 或引號。
@@ -179,6 +185,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             default_paths,
             list_drives,
+            user_places,
             list_dir,
             load_session,
             save_session,

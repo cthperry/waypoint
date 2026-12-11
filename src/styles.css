@@ -169,6 +169,7 @@ select:focus {
 }
 
 .pane {
+  container-type: inline-size;
   display: grid;
   grid-template-rows: auto auto 1fr auto;
   min-width: 0;
@@ -230,7 +231,8 @@ select:focus {
 }
 
 .filter-input {
-  width: 190px;
+  /* 窗格變窄（例如開著側邊欄）時先縮篩選框，把空間留給路徑列 */
+  width: clamp(110px, 100cqw - 500px, 190px);
   height: 28px;
   margin-left: 4px;
 }
