@@ -12,6 +12,39 @@ import { PreviewOverlay } from "./PreviewOverlay";
 
 export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename" | "extract" | "hash";
 
+/** 窗格內部的動作，由指令登錄表（命令面板、快捷鍵、右鍵選單）透過 PaneHandle.run 執行。 */
+export type PaneAction =
+  | "back"
+  | "forward"
+  | "up"
+  | "refresh"
+  | "selectAll"
+  | "editPath"
+  | "filter"
+  | "copyPath"
+  | "preview"
+  | "drives"
+  | "open"
+  | "reveal";
+
+/** 指令判斷能不能用時需要的窗格狀態。 */
+export interface PaneInfo {
+  canBack: boolean;
+  canForward: boolean;
+  canUp: boolean;
+  /** 有選取項目。 */
+  hasSelection: boolean;
+  /** 選取的項目中有檔案（不是資料夾）。 */
+  hasFileSelection: boolean;
+  /** 游標或選取的第一個項目（開啟、預覽用）。 */
+  hasCursor: boolean;
+  /** 選取的第一個項目是可以解壓縮的壓縮檔。 */
+  selectionIsArchive: boolean;
+  inArchive: boolean;
+  /** 選取的資料夾（加入我的最愛用）。 */
+  selectedFolders: string[];
+}
+
 export interface PaneHandle {
   path: () => string;
   selectedPaths: () => string[];
@@ -25,6 +58,10 @@ export interface PaneHandle {
   selectPaths: (paths: string[]) => void;
   /** 前往 `folder` 並選取其中的 `path`（搜尋結果用）。 */
   reveal: (folder: string, path: string) => Promise<boolean>;
+  run: (action: PaneAction) => void;
+  /** 送出檔案指令（壓縮檔內唯讀的檢查在這裡）。 */
+  command: (command: PaneCommand) => void;
+  info: () => PaneInfo;
 }
 
 interface Props {
@@ -41,7 +78,18 @@ interface Props {
   compareMarks?: ReadonlyMap<string, RowMark> | null;
   /** 比對時只顯示差異（藏起相同的項目）。 */
   hideSame?: boolean;
+  /** 顯示隱藏項目（Ctrl+H）。 */
+  showHidden?: boolean;
+  /** 清單上的按鍵先交給指令登錄表；有指令處理時回傳 true。 */
+  onShortcut?: (e: React.KeyboardEvent) => boolean;
+  /** 從指令登錄表取得右鍵選單項目（已綁定這個窗格）；hideWhenDisabled 時停用的項目不列出。 */
+  menuCommand?: (id: string, hideWhenDisabled?: boolean) => MenuItem | null;
+  /** 在路徑列輸入「>」時開啟命令面板。 */
+  onOpenPalette?: (query: string) => void;
 }
+
+/** 拖曳資料夾（到側邊欄的我的最愛）用的資料格式。 */
+export const FOLDER_DRAG_TYPE = "application/x-perry-folders";
 
 const ROW = 26;
 const OVERSCAN = 8;
@@ -58,6 +106,10 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     onCursorChange,
     compareMarks,
     hideSame,
+    showHidden = false,
+    onShortcut,
+    menuCommand,
+    onOpenPalette,
   } = props;
   const [nav, setNav] = useState<NavState>(() => createNav(initialPath));
   const [listing, setListing] = useState<Listing | null>(null);
@@ -83,6 +135,8 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const navRef = useRef(nav);
   navRef.current = nav;
   const pendingReveal = useRef<string | null>(null);
+  const showHiddenRef = useRef(showHidden);
+  showHiddenRef.current = showHidden;
 
   const entries = useMemo(() => {
     const matched = filterByName(listing?.entries ?? [], filter);
@@ -114,7 +168,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     async (path: string, apply: (listed: string) => NavState, keepSelection: boolean) => {
       const seq = ++loadSeq.current;
       try {
-        const result = await api.listDir(path, false);
+        const result = await api.listDir(path, showHiddenRef.current);
         if (seq !== loadSeq.current) return false;
         const next = apply(result.path);
         setNav(next);
@@ -221,6 +275,16 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     if (listing?.parent) void navigate(listing.parent);
   };
 
+  // Ctrl+H 切換顯示隱藏項目時重新讀取，保留選取。
+  const firstHidden = useRef(true);
+  useEffect(() => {
+    if (firstHidden.current) {
+      firstHidden.current = false;
+      return;
+    }
+    void refresh();
+  }, [showHidden]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     void load(initialPath, (p) => createNav(p), false);
     // 只在第一次掛上時讀取起始資料夾。
@@ -272,6 +336,9 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         }
       },
       reveal,
+      run: (action: PaneAction) => actionsRef.current[action](),
+      command: (command: PaneCommand) => commandRef.current(command),
+      info: () => infoRef.current(),
     }),
     [selectedPaths, refresh, showStatus, navigate, reveal],
   );
@@ -335,17 +402,8 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       e.stopPropagation();
     };
 
-    if (e.altKey && (key === "F1" || key === "F2")) return handled(), openDriveMenu();
-    if (e.altKey && key === "ArrowLeft") return handled(), back();
-    if (e.altKey && key === "ArrowRight") return handled(), forward();
-    if (e.altKey && key === "ArrowUp") return handled(), up();
-    if (e.ctrlKey && key.toLowerCase() === "r") return handled(), void refresh();
-    if (e.ctrlKey && key.toLowerCase() === "a") {
-      handled();
-      setSelected(new Set(entries.map((x) => x.path)));
-      return;
-    }
-    if (e.ctrlKey && key.toLowerCase() === "z") return handled(), onCommand("undoRename");
+    // 指令（F5、Delete、Ctrl+R、Alt+← 等）都在指令登錄表，這裡只處理游標移動與選取。
+    if (onShortcut?.(e)) return handled();
     if (e.ctrlKey && key === " ") {
       handled();
       const entry = entries[cursor];
@@ -356,13 +414,6 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         else next.add(entry.path);
         return next;
       });
-      return;
-    }
-    if (e.ctrlKey && key.toLowerCase() === "l") return handled(), startEditingPath();
-    if (e.ctrlKey && key.toLowerCase() === "f") return handled(), filterRef.current?.focus();
-    if (e.ctrlKey && e.shiftKey && key.toLowerCase() === "c") {
-      handled();
-      void copyPaths();
       return;
     }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
@@ -382,18 +433,8 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         return handled(), moveCursor(entries.length - 1, e.shiftKey);
       case "Enter":
         return handled(), open(entries[cursor]);
-      case "Backspace":
-        return handled(), up();
       case "Tab":
         return handled(), onSwitchPane();
-      case "F5":
-        return handled(), onCommand("copy");
-      case "F6":
-        return handled(), onCommand("move");
-      case "F2":
-        return handled(), onCommand("rename");
-      case "Delete":
-        return handled(), onCommand("delete");
       case "Escape":
         handled();
         if (filter) setFilter("");
@@ -458,29 +499,56 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
 
   const hasSelection = selected.size > 0;
   const firstSelected = entries.find((x) => selected.has(x.path));
+  const selectionIsArchive = !inArchive && !!firstSelected && !firstSelected.isDir && isArchiveName(firstSelected.name);
+
+  // 指令登錄表透過 PaneHandle.run／info 使用的動作與狀態，每次重新繪製時更新。
+  const actionsRef = useRef<Record<PaneAction, () => void>>(null!);
+  actionsRef.current = {
+    back,
+    forward,
+    up,
+    refresh: () => void refresh(),
+    selectAll: () => setSelected(new Set(entries.map((x) => x.path))),
+    editPath: startEditingPath,
+    filter: () => filterRef.current?.focus(),
+    copyPath: () => void copyPaths(),
+    preview: () => entries[cursor] && setPreviewing(true),
+    drives: openDriveMenu,
+    open: () => open(firstSelected ?? entries[cursor]),
+    reveal: () =>
+      void api.revealItem(firstSelected?.path ?? nav.path).catch((e) => setStatus(`無法開啟：${(e as Error).message}`)),
+  };
+  const commandRef = useRef(onCommand);
+  commandRef.current = onCommand;
+  const infoRef = useRef<() => PaneInfo>(null!);
+  infoRef.current = () => ({
+    canBack: nav.back.length > 0,
+    canForward: nav.forward.length > 0,
+    canUp: !!listing?.parent,
+    hasSelection,
+    hasFileSelection: entries.some((x) => selected.has(x.path) && !x.isDir),
+    hasCursor: !!(firstSelected ?? entries[cursor]),
+    selectionIsArchive,
+    inArchive,
+    selectedFolders: entries.filter((x) => selected.has(x.path) && x.isDir).map((x) => x.path),
+  });
+
+  // 右鍵選單：指令來自登錄表（名稱、快捷鍵、能不能用都和命令面板一致）。
+  const fromRegistry = (...ids: (string | [string, "hideWhenDisabled"])[]): MenuItem[] =>
+    ids.flatMap((id) => {
+      const item = Array.isArray(id) ? menuCommand?.(id[0], true) : menuCommand?.(id);
+      return item ? [item] : [];
+    });
   const menuItems: MenuItem[] = [
-    { label: "開啟", disabled: !firstSelected, action: () => open(firstSelected) },
-    { label: "快速預覽", shortcut: "Space", disabled: !entries[cursor], action: () => setPreviewing(true) },
-    ...(!inArchive && firstSelected && !firstSelected.isDir && isArchiveName(firstSelected.name)
-      ? [
-          { label: "用預設程式開啟", action: () => void api.openItem(firstSelected.path).catch(() => {}) },
-          { label: "解壓縮到另一側", action: () => onCommand("extract") },
-        ]
+    ...fromRegistry("file.open", "view.preview"),
+    ...(selectionIsArchive
+      ? [{ label: "用預設程式開啟", action: () => void api.openItem(firstSelected.path).catch(() => {}) }]
       : []),
+    ...fromRegistry(["file.extract", "hideWhenDisabled"]),
     { separator: true },
-    { label: "複製到另一側", shortcut: "F5", disabled: !hasSelection, action: () => onCommand("copy") },
-    { label: "移動到另一側", shortcut: "F6", disabled: !hasSelection, action: () => onCommand("move") },
-    { label: "批次改名", shortcut: "F2", action: () => onCommand("rename") },
-    { label: "刪除到資源回收筒", shortcut: "Delete", disabled: !hasSelection, action: () => onCommand("delete") },
+    ...fromRegistry("file.copy", "file.move", "file.rename", "file.delete"),
     { separator: true },
-    { label: "複製路徑", shortcut: "Ctrl+Shift+C", action: () => void copyPaths() },
-    { label: "計算 SHA-256", disabled: !entries.some((x) => selected.has(x.path) && !x.isDir), action: () => onCommand("hash") },
-    {
-      label: "在檔案總管中顯示",
-      action: () =>
-        api.revealItem(firstSelected?.path ?? nav.path).catch((e) => setStatus(`無法開啟：${(e as Error).message}`)),
-    },
-    { label: "重新整理", shortcut: "Ctrl+R", action: () => void refresh() },
+    ...fromRegistry("file.copyPath", "file.hash", "file.reveal", "fav.add", "nav.refresh"),
   ];
 
   const start = Math.max(0, Math.floor(scrollTop / ROW) - OVERSCAN);
@@ -494,12 +562,27 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       ? `已選取 ${selected.size} 個項目${selectedSize ? `（${formatSize(selectedSize)}）` : ""}，共 ${entries.length} 個`
       : filter
         ? `符合 ${entries.length} 個，共 ${total} 個項目`
-        : `${total} 個項目`);
+        : `${total} 個項目`) +
+      (showHidden ? "・顯示隱藏項目" : "");
 
   const currentRoot = listing?.crumbs[0]?.path;
 
   return (
-    <section className={`pane${active ? " active" : ""}`} onMouseDown={onActivate}>
+    <section
+      className={`pane${active ? " active" : ""}`}
+      onMouseDown={(e) => {
+        onActivate();
+        // 滑鼠側鍵：擋掉 WebView 預設的上一頁，改成這個窗格的上一頁／下一頁
+        if (e.button === 3 || e.button === 4) e.preventDefault();
+      }}
+      onMouseUp={(e) => {
+        if (e.button !== 3 && e.button !== 4) return;
+        e.preventDefault();
+        if (e.button === 3) back();
+        else forward();
+        focusList();
+      }}
+    >
       <div className="pane-toolbar">
         <button title="上一頁（Alt+←）" disabled={nav.back.length === 0} onClick={() => (back(), focusList())}>
           ←
@@ -527,7 +610,16 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
             className="path-input"
             value={pathText}
             spellCheck={false}
-            onChange={(e) => setPathText(e.target.value)}
+            onChange={(e) => {
+              const text = e.target.value;
+              // 和 VS Code 一樣：路徑列打「>」改開命令面板
+              if (text.startsWith(">") && onOpenPalette) {
+                setEditingPath(false);
+                onOpenPalette(text.slice(1));
+                return;
+              }
+              setPathText(text);
+            }}
             onBlur={() => setEditingPath(false)}
             onKeyDown={(e) => {
               e.stopPropagation();
@@ -560,7 +652,8 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         <input
           ref={filterRef}
           className="filter-input"
-          placeholder="篩選（Ctrl+F，可用 * ?）"
+          placeholder="篩選（Ctrl+F）"
+          title="篩選目前的清單，可用萬用字元 * 與 ?（Ctrl+F）"
           value={filter}
           spellCheck={false}
           onChange={(e) => {
@@ -615,6 +708,16 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
                   if (e.button === 0) clickRow(index, e);
                 }}
                 onDoubleClick={() => open(entry)}
+                draggable={entry.isDir}
+                onDragStart={(e) => {
+                  // 拖曳資料夾到側邊欄加入我的最愛；拖曳的是已選取的列時一起帶上其他選取的資料夾
+                  const folders = isSelected
+                    ? entries.filter((x) => x.isDir && selected.has(x.path)).map((x) => x.path)
+                    : [entry.path];
+                  e.dataTransfer.setData(FOLDER_DRAG_TYPE, JSON.stringify(folders));
+                  e.dataTransfer.setData("text/plain", folders.join("\r\n"));
+                  e.dataTransfer.effectAllowed = "link";
+                }}
                 onContextMenu={(e) => {
                   e.stopPropagation();
                   onContextMenu(e, index);

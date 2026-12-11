@@ -1,4 +1,5 @@
-//! 工作階段：把分頁與左右窗格路徑存成 JSON，重開程式時還原。
+//! 工作階段：把分頁與左右窗格路徑、我的最愛與側邊欄狀態存成 JSON，重開程式時還原。
+//! 新增的欄位一律有 serde 預設值，舊版存下的檔案仍能讀取。
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -20,6 +21,42 @@ pub struct TabSnapshot {
     pub right: String,
     #[serde(default)]
     pub active: Side,
+    /// 左側窗格顯示隱藏項目（Ctrl+H）。
+    #[serde(default)]
+    pub left_hidden: bool,
+    /// 右側窗格顯示隱藏項目（Ctrl+H）。
+    #[serde(default)]
+    pub right_hidden: bool,
+}
+
+/// 側邊欄「我的最愛」中的一個資料夾。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Favorite {
+    pub name: String,
+    pub path: String,
+}
+
+pub const DEFAULT_SIDEBAR_WIDTH: u32 = 200;
+
+fn default_sidebar_width() -> u32 {
+    DEFAULT_SIDEBAR_WIDTH
+}
+
+/// 側邊欄的寬度與是否收合（Ctrl+B）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarState {
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub width: u32,
+}
+
+impl Default for SidebarState {
+    fn default() -> Self {
+        Self { collapsed: false, width: DEFAULT_SIDEBAR_WIDTH }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +65,10 @@ pub struct SessionSnapshot {
     pub tabs: Vec<TabSnapshot>,
     #[serde(default)]
     pub selected: usize,
+    #[serde(default)]
+    pub favorites: Vec<Favorite>,
+    #[serde(default)]
+    pub sidebar: SidebarState,
 }
 
 impl SessionSnapshot {
@@ -45,6 +86,8 @@ impl SessionSnapshot {
             tab.right = usable(&tab.right);
         }
         self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
+        // 我的最愛保留不存在的資料夾（可能是暫時沒接上的隨身碟或網路磁碟），只去掉空白路徑。
+        self.favorites.retain(|f| !f.path.trim().is_empty());
         self
     }
 }
@@ -90,14 +133,22 @@ mod tests {
     use super::*;
 
     fn tab(l: &str, r: &str) -> TabSnapshot {
-        TabSnapshot { left: l.into(), right: r.into(), active: Side::Right }
+        TabSnapshot { left: l.into(), right: r.into(), active: Side::Right, left_hidden: false, right_hidden: true }
+    }
+
+    fn snapshot(tabs: Vec<TabSnapshot>, selected: usize) -> SessionSnapshot {
+        SessionSnapshot { tabs, selected, favorites: Vec::new(), sidebar: SidebarState::default() }
     }
 
     #[test]
     fn round_trips_through_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let store = SessionStore::new(tmp.path().join("sub").join("session.json"));
-        let snap = SessionSnapshot { tabs: vec![tab("a", "b"), tab("c", "d")], selected: 1 };
+        let snap = SessionSnapshot {
+            favorites: vec![Favorite { name: "報告".into(), path: "C:\\報告".into() }],
+            sidebar: SidebarState { collapsed: true, width: 300 },
+            ..snapshot(vec![tab("a", "b"), tab("c", "d")], 1)
+        };
         store.save(&snap).unwrap();
         assert_eq!(store.load(), Some(snap));
     }
@@ -128,8 +179,43 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().to_string_lossy().into_owned();
         let gone = tmp.path().join("gone").to_string_lossy().into_owned();
-        let snap = SessionSnapshot { tabs: vec![tab(&real, &gone)], selected: 0 }.sanitized("FALLBACK");
+        let mut snap = snapshot(vec![tab(&real, &gone)], 0);
+        snap.favorites = vec![
+            Favorite { name: "不見了".into(), path: gone.clone() },
+            Favorite { name: "空白".into(), path: "  ".into() },
+        ];
+        let snap = snap.sanitized("FALLBACK");
         assert_eq!(snap.tabs[0].left, real);
         assert_eq!(snap.tabs[0].right, "FALLBACK");
+        assert!(snap.tabs[0].right_hidden, "顯示隱藏項目的設定要保留");
+        assert_eq!(snap.favorites.len(), 1, "不存在的資料夾保留，空白路徑去掉");
+        assert_eq!(snap.favorites[0].path, gone);
+    }
+
+    #[test]
+    fn old_sessions_without_new_fields_still_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(tmp.path().join("session.json"));
+        // 加入我的最愛與 Ctrl+H 之前的格式
+        fs::write(store.path(), r#"{"tabs":[{"left":"a","right":"b","active":"right"}],"selected":0}"#).unwrap();
+        let snap = store.load().unwrap();
+        assert_eq!(snap.tabs[0].active, Side::Right);
+        assert!(!snap.tabs[0].left_hidden && !snap.tabs[0].right_hidden);
+        assert!(snap.favorites.is_empty());
+        assert_eq!(snap.sidebar, SidebarState { collapsed: false, width: DEFAULT_SIDEBAR_WIDTH });
+        // 只有部分側邊欄欄位
+        fs::write(store.path(), r#"{"tabs":[{"left":"a","right":"b"}],"sidebar":{"collapsed":true}}"#).unwrap();
+        assert_eq!(store.load().unwrap().sidebar, SidebarState { collapsed: true, width: DEFAULT_SIDEBAR_WIDTH });
+    }
+
+    #[test]
+    fn new_fields_use_camel_case_json() {
+        let mut snap = snapshot(vec![tab("a", "b")], 0);
+        snap.favorites.push(Favorite { name: "A".into(), path: "C:\\A".into() });
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["tabs"][0]["rightHidden"], true);
+        assert_eq!(json["tabs"][0]["leftHidden"], false);
+        assert_eq!(json["favorites"][0]["name"], "A");
+        assert_eq!(json["sidebar"]["width"], DEFAULT_SIDEBAR_WIDTH);
     }
 }

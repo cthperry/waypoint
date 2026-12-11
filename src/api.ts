@@ -31,11 +31,33 @@ export interface TabSnapshot {
   left: string;
   right: string;
   active: Side;
+  /** 窗格顯示隱藏項目（Ctrl+H）；舊版工作階段沒有這兩個欄位。 */
+  leftHidden?: boolean;
+  rightHidden?: boolean;
+}
+
+export interface FavoriteSnapshot {
+  name: string;
+  path: string;
+}
+
+export interface SidebarSnapshot {
+  collapsed: boolean;
+  width: number;
 }
 
 export interface SessionSnapshot {
   tabs: TabSnapshot[];
   selected: number;
+  favorites?: FavoriteSnapshot[];
+  sidebar?: SidebarSnapshot;
+}
+
+/** 側邊欄的常用位置。 */
+export interface Place {
+  id: "desktop" | "documents" | "downloads" | "pictures";
+  label: string;
+  path: string;
 }
 
 export type TransferKind = "copy" | "move";
@@ -116,6 +138,7 @@ export interface Drive {
 
 export const api = {
   listDrives: () => call<Drive[]>("list_drives"),
+  userPlaces: () => call<Place[]>("user_places"),
   defaultPaths: () => call<{ home: string; downloads: string }>("default_paths"),
   listDir: (path: string, showHidden: boolean) => call<Listing>("list_dir", { path, showHidden }),
   loadSession: () => call<SessionSnapshot | null>("load_session"),

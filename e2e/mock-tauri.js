@@ -391,6 +391,10 @@
         free: (i === 0 ? 120 : 30) * 1024 ** 3,
       })),
     default_paths: () => ({ home: HOME, downloads: `${HOME}\\Downloads` }),
+    user_places: () =>
+      [["desktop", "桌面", "Desktop"], ["documents", "文件", "Documents"], ["downloads", "下載", "Downloads"], ["pictures", "圖片", "Pictures"]]
+        .map(([id, label, folder]) => ({ id, label, path: `${HOME}\\${folder}` }))
+        .filter((p) => lookup(p.path)),
     list_dir: async (args) => {
       if (state.listDelay) await sleep(state.listDelay);
       return listDir(args);

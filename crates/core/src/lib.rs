@@ -7,6 +7,7 @@ pub mod hash;
 pub mod listing;
 pub mod natural;
 pub mod paths;
+pub mod places;
 pub mod preview;
 pub mod rename;
 pub mod search;

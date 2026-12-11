@@ -618,7 +618,7 @@ appTest("右鍵選單：開啟、選項動作、Esc 與點外面關閉", async (
   assert.deepEqual(await selectedNames(pane), ["notes.txt"]);
   assert.deepEqual(
     await menu.locator(".menu-item > span:first-child").allTextContents(),
-    ["開啟", "快速預覽", "複製到另一側", "移動到另一側", "批次改名", "刪除到資源回收筒", "複製路徑", "計算 SHA-256", "在檔案總管中顯示", "重新整理"],
+    ["開啟", "快速預覽", "複製到另一側", "移動到另一側", "批次改名", "刪除到資源回收筒", "複製路徑", "計算 SHA-256", "在檔案總管中顯示", "加入我的最愛", "重新整理"],
   );
   // 選單不超出視窗
   const box = await menu.boundingBox();
@@ -735,7 +735,12 @@ appTest("分頁：Ctrl+T、Ctrl+Tab、Ctrl+W、按鈕、工作階段儲存", asy
   await page.keyboard.press("Tab");
   await eventually(async () => {
     const saved = await mock(page, () => window.__mock.state.session);
-    assert.deepEqual(saved, { tabs: [{ left: HOME, right: `${HOME}\\Downloads`, active: "right" }], selected: 0 });
+    assert.deepEqual(saved, {
+      tabs: [{ left: HOME, right: `${HOME}\\Downloads`, active: "right", leftHidden: false, rightHidden: false }],
+      selected: 0,
+      favorites: [],
+      sidebar: { collapsed: false, width: 200 },
+    });
   });
 });
 
@@ -764,6 +769,386 @@ appTest(
     },
   },
 );
+
+// ---- 命令面板、側邊欄、分頁快捷鍵 ----
+const palette = (page) => page.locator(".palette");
+const paletteTitles = (page) => page.locator(".palette-item .palette-title").allTextContents();
+const sidebar = (page) => page.locator(".sidebar");
+const favNames = (page) => page.locator(".side-item.favorite .side-name").allTextContents();
+const favItem = (page, name) => page.locator(".side-item.favorite", { has: page.locator(".side-name", { hasText: new RegExp(`^${name}$`) }) });
+const savedSession = (page) => mock(page, () => window.__mock.state.session);
+
+appTest("命令面板：Ctrl+Shift+P 開啟、模糊篩選、顯示快捷鍵、Enter 對作用中窗格執行、焦點回到清單", async (page) => {
+  const pane = left(page);
+  await openFolder(page, pane, "Documents");
+  await row(pane, "todo.md").click();
+
+  await page.keyboard.press("Control+Shift+P");
+  await palette(page).waitFor();
+  await eventually(async () => assert.equal(await page.evaluate(() => document.activeElement?.className), "palette-input"));
+  // 空白查詢時列出全部指令（不含命令面板本身），每個都有中文名稱
+  const all = await paletteTitles(page);
+  assert.ok(all.length > 30, `指令數量 ${all.length}`);
+  assert.ok(!all.includes("命令面板"));
+  const newTab = page.locator(".palette-item", { hasText: "新分頁" });
+  assert.equal(await newTab.locator(".palette-key").textContent(), "Ctrl+T");
+  assert.equal(await page.locator(".palette-item", { hasText: "上一層" }).locator(".palette-key").textContent(), "Alt+↑");
+
+  // 模糊比對：「複另」對到「複製到另一側」，符合的字加粗；英文關鍵字也可以
+  await page.keyboard.type("複另");
+  await eventually(async () => assert.equal((await paletteTitles(page))[0], "複製到另一側"));
+  assert.deepEqual(await page.locator(".palette-item.cursor .palette-hit").allTextContents(), ["複", "另"]);
+  await page.locator(".palette-input").fill("move");
+  await eventually(async () => assert.equal((await paletteTitles(page))[0], "移動到另一側"));
+  await page.locator(".palette-input").fill("沒有這種指令xyz");
+  await page.locator(".palette-empty").waitFor();
+
+  // Enter 執行：複製到另一側，面板關閉、焦點回到左側清單
+  await page.locator(".palette-input").fill("複製到另一側");
+  await page.keyboard.press("Enter");
+  await palette(page).waitFor({ state: "detached" });
+  await eventually(async () => assert.ok((await names(right(page))).includes("todo.md")));
+  assert.equal(await focusedPaneIndex(page), 0, "執行後焦點回到清單");
+
+  // 最近用過的指令排在最前面
+  await page.keyboard.press("Control+Shift+P");
+  await palette(page).waitFor();
+  assert.equal((await paletteTitles(page))[0], "複製到另一側");
+
+  // 停用的指令呈灰色、Enter 不會執行
+  await page.keyboard.press("Escape");
+  await palette(page).waitFor({ state: "detached" });
+  assert.equal(await focusedPaneIndex(page), 0, "Esc 關閉後焦點回到清單");
+  await page.keyboard.press("Escape"); // 取消選取
+  await eventually(async () => assert.deepEqual(await selectedNames(pane), []));
+  await page.keyboard.press("Control+Shift+P");
+  await page.keyboard.type("刪除到資源回收筒");
+  const del = page.locator(".palette-item", { hasText: "刪除到資源回收筒" });
+  assert.equal(await del.getAttribute("aria-disabled"), "true");
+  await page.keyboard.press("Enter");
+  assert.equal(await palette(page).count(), 1, "停用的指令不執行，面板保持開啟");
+  // 再按一次 Ctrl+Shift+P 也會關閉
+  await page.keyboard.press("Control+Shift+P");
+  await palette(page).waitFor({ state: "detached" });
+
+  // 對作用中的窗格執行：切到右側後執行「上一層」
+  await page.keyboard.press("Tab");
+  await eventually(async () => assert.equal(await focusedPaneIndex(page), 1));
+  await page.keyboard.press("Control+Shift+P");
+  await page.keyboard.type("上一層");
+  await page.keyboard.press("Enter");
+  await expectPath(right(page), HOME);
+  await expectPath(pane, `${HOME}\\Documents`);
+  assert.equal(await focusedPaneIndex(page), 1);
+
+  // 用滑鼠點選項目也能執行；會開輸入框的指令讓焦點留在輸入框
+  await page.keyboard.press("Control+Shift+P");
+  await page.keyboard.type("輸入路徑");
+  await page.locator(".palette-item", { hasText: "輸入路徑" }).click();
+  await eventually(async () => assert.equal(await page.evaluate(() => document.activeElement?.className), "path-input"));
+  // 路徑列打「>」改開命令面板
+  await page.keyboard.type(">");
+  await palette(page).waitFor();
+  assert.equal(await page.locator(".palette-input").inputValue(), "");
+  assert.equal(await right(page).locator(".path-input").count(), 0);
+  await page.keyboard.type("前往 文件");
+  await eventually(async () => assert.equal((await paletteTitles(page))[0], "前往 文件"));
+  await page.keyboard.press("Enter");
+  await expectPath(right(page), `${HOME}\\Documents`);
+  assert.equal(await focusedPaneIndex(page), 1);
+
+  // 點背景關閉
+  await page.keyboard.press("Control+Shift+P");
+  await palette(page).waitFor();
+  await page.mouse.click(10, 800);
+  await palette(page).waitFor({ state: "detached" });
+  assert.equal(await focusedPaneIndex(page), 1);
+});
+
+appTest("我的最愛：Ctrl+D、右鍵加入、拖曳資料夾與分頁、點選前往、拖曳排序、改名、移除與復原", async (page) => {
+  const pane = left(page);
+  assert.equal(await sidebar(page).isVisible(), true, "側邊欄預設顯示");
+  await page.locator(".side-hint").waitFor();
+  // 磁碟與常用位置
+  assert.deepEqual(await page.locator(".side-item.drive .side-name").allTextContents().then((t) => t.map((x) => x.slice(0, 7))), ["系統（C:）", "D:"]);
+  assert.match(await page.locator(".side-item.drive").first().locator(".side-free").textContent(), /120 GB/);
+  assert.deepEqual(await page.locator(".side-item.place .side-name").allTextContents(), ["文件", "下載", "圖片"]);
+
+  // Ctrl+D：加入選取的資料夾；焦點留在清單
+  await row(pane, "Documents").click();
+  await page.keyboard.press("Control+d");
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents"]));
+  assert.equal(await focusedPaneIndex(page), 0);
+  assert.match(await job(page), /已加入我的最愛：Documents/);
+  await page.keyboard.press("Control+d");
+  await eventually(async () => assert.match(await job(page), /已在我的最愛中/));
+  assert.deepEqual(await favNames(page), ["Documents"]);
+
+  // 右鍵「加入我的最愛」
+  await row(pane, "Pictures").click({ button: "right" });
+  await page.locator(".context-menu .menu-item", { hasText: "加入我的最愛" }).click();
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents", "Pictures"]));
+  assert.equal(await focusedPaneIndex(page), 0);
+
+  // 把清單中的資料夾拖到第一個項目的上半部：放在最前面
+  await row(pane, "Music").dragTo(favItem(page, "Documents"), { targetPosition: { x: 30, y: 3 } });
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Music", "Documents", "Pictures"]));
+  // 檔案不能拖
+  assert.equal(await row(pane, "hello.txt").getAttribute("draggable"), "false");
+
+  // 把分頁拖到我的最愛的空白處：加到最後（分頁目前的資料夾）
+  const favBox = await page.locator(".side-section.favorites").boundingBox();
+  await page.locator(".tab").first().dragTo(page.locator(".side-section.favorites"), { targetPosition: { x: 60, y: favBox.height - 3 } });
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Music", "Documents", "Pictures", "perry"]));
+
+  // 點選：在作用中的窗格開啟，焦點回到清單，目前位置會標示
+  await favItem(page, "Pictures").locator(".side-link").click();
+  await expectPath(pane, `${HOME}\\Pictures`);
+  assert.equal(await focusedPaneIndex(page), 0);
+  await eventually(async () => assert.match(await favItem(page, "Pictures").getAttribute("class"), /current/));
+  // 常用位置、磁碟
+  await page.locator(".side-item.place", { hasText: "下載" }).click();
+  await expectPath(pane, `${HOME}\\Downloads`);
+  await page.locator(".side-item.drive", { hasText: "D:" }).click();
+  await expectPath(pane, "D:\\");
+  assert.equal(await focusedPaneIndex(page), 0);
+
+  // 拖曳排序：Pictures 拖到 Music 的上半部
+  await favItem(page, "Pictures").dragTo(favItem(page, "Music"), { targetPosition: { x: 30, y: 3 } });
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Pictures", "Music", "Documents", "perry"]));
+  // Music 拖到 Documents 的下半部
+  await favItem(page, "Music").dragTo(favItem(page, "Documents"), { targetPosition: { x: 30, y: 24 } });
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Pictures", "Documents", "Music", "perry"]));
+  // 右鍵「下移」
+  await favItem(page, "Pictures").click({ button: "right" });
+  await page.locator(".context-menu .menu-item", { hasText: "下移" }).click();
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents", "Pictures", "Music", "perry"]));
+  assert.equal(await focusedPaneIndex(page), 0);
+
+  // 改名：Enter 套用、Esc 取消，結束後焦點回到清單
+  await favItem(page, "Pictures").click({ button: "right" });
+  await page.locator(".context-menu .menu-item", { hasText: "重新命名" }).click();
+  const input = page.locator(".side-rename");
+  await eventually(async () => assert.equal(await page.evaluate(() => document.activeElement?.className), "side-rename"));
+  await input.fill("相片");
+  await input.press("Enter");
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents", "相片", "Music", "perry"]));
+  assert.equal(await focusedPaneIndex(page), 0);
+  await favItem(page, "相片").click({ button: "right" });
+  await page.locator(".context-menu .menu-item", { hasText: "重新命名" }).click();
+  await input.fill("不要");
+  await input.press("Escape");
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents", "相片", "Music", "perry"]));
+  assert.equal(await focusedPaneIndex(page), 0);
+
+  // 移除後復原（放回原本的位置）
+  await favItem(page, "相片").hover();
+  await favItem(page, "相片").locator(".side-remove").click();
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents", "Music", "perry"]));
+  assert.match(await page.locator(".side-undo").textContent(), /已移除「相片」/);
+  assert.equal(await focusedPaneIndex(page), 0);
+  await page.locator(".side-undo button", { hasText: "復原" }).click();
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents", "相片", "Music", "perry"]));
+  assert.equal(await page.locator(".side-undo").count(), 0);
+  assert.equal(await focusedPaneIndex(page), 0);
+  // 右鍵移除
+  await favItem(page, "perry").click({ button: "right" });
+  await page.locator(".context-menu .menu-item", { hasText: "從我的最愛移除" }).click();
+  await eventually(async () => assert.deepEqual(await favNames(page), ["Documents", "相片", "Music"]));
+
+  // 在另一側開啟
+  await favItem(page, "Music").click({ button: "right" });
+  await page.locator(".context-menu .menu-item", { hasText: "在另一側開啟" }).click();
+  await expectPath(right(page), `${HOME}\\Music`);
+  await eventually(async () => assert.equal(await focusedPaneIndex(page), 1));
+
+  // 存進工作階段
+  await eventually(async () =>
+    assert.deepEqual((await savedSession(page)).favorites, [
+      { name: "Documents", path: `${HOME}\\Documents` },
+      { name: "相片", path: `${HOME}\\Pictures` },
+      { name: "Music", path: `${HOME}\\Music` },
+    ]),
+  );
+  // 命令面板可以直接前往我的最愛
+  await page.keyboard.press("Control+Shift+P");
+  await page.keyboard.type("相片");
+  await eventually(async () => assert.equal((await paletteTitles(page))[0], "前往 相片"));
+  await page.keyboard.press("Enter");
+  await expectPath(right(page), `${HOME}\\Pictures`);
+});
+
+appTest("Ctrl+Shift+T 重新開啟關閉的分頁、Ctrl+1…9 切換分頁", async (page) => {
+  const tabs = page.locator(".tab");
+  const selectedIndex = () => page.locator(".tab").evaluateAll((els) => els.findIndex((el) => el.getAttribute("aria-selected") === "true"));
+  const visible = () => page.locator('.dual:not([style*="none"]) .pane');
+  const visibleFocus = () =>
+    page.evaluate(() => [...document.querySelectorAll('.dual:not([style*="none"]) .list')].indexOf(document.activeElement));
+
+  // 沒有關閉過的分頁時不做事
+  await page.keyboard.press("Control+Shift+T");
+  assert.equal(await tabs.count(), 1);
+
+  await page.keyboard.press("Control+t");
+  await page.keyboard.press("Control+t");
+  await eventually(async () => assert.equal(await tabs.count(), 3));
+  // 第二個分頁：左側文件、右側圖片，右側作用中並顯示隱藏項目
+  await page.keyboard.press("Control+2");
+  await eventually(async () => assert.equal(await selectedIndex(), 1));
+  await row(visible().nth(0), "Documents").dblclick();
+  await expectPath(visible().nth(0), `${HOME}\\Documents`);
+  await visible().nth(1).locator(".crumb", { hasText: "perry" }).click();
+  await row(visible().nth(1), "Pictures").dblclick();
+  await expectPath(visible().nth(1), `${HOME}\\Pictures`);
+  await page.keyboard.press("Control+h");
+
+  await page.keyboard.press("Control+1");
+  await eventually(async () => assert.equal(await selectedIndex(), 0));
+  await eventually(async () => assert.equal(await visibleFocus(), 0));
+  await page.keyboard.press("Control+3");
+  await eventually(async () => assert.equal(await selectedIndex(), 2));
+  // 超過分頁數量的數字不做事
+  await page.keyboard.press("Control+9");
+  assert.equal(await selectedIndex(), 2);
+
+  // 關閉第二個分頁再重新開啟：回到原本的位置、兩側路徑與設定都還原
+  await page.keyboard.press("Control+2");
+  await eventually(async () => assert.equal(await selectedIndex(), 1));
+  await page.keyboard.press("Control+w");
+  await eventually(async () => assert.equal(await tabs.count(), 2));
+  assert.deepEqual(await page.locator(".tab .tab-title").allTextContents(), ["perry", "perry"]);
+  await page.keyboard.press("Control+Shift+T");
+  await eventually(async () => assert.equal(await tabs.count(), 3));
+  assert.equal(await selectedIndex(), 1);
+  assert.deepEqual(await page.locator(".tab .tab-title").allTextContents(), ["perry", "Pictures", "perry"]);
+  await expectPath(visible().nth(0), `${HOME}\\Documents`);
+  await expectPath(visible().nth(1), `${HOME}\\Pictures`);
+  assert.match(await visible().nth(1).getAttribute("class"), /active/);
+  await eventually(async () => assert.equal(await visibleFocus(), 1));
+  await eventually(async () => assert.match(await status(visible().nth(1)), /顯示隱藏項目/));
+
+  // 連續關閉兩個再依序還原（後關的先回來）
+  await page.keyboard.press("Control+w");
+  await page.keyboard.press("Control+1");
+  await page.keyboard.press("Control+w");
+  await eventually(async () => assert.equal(await tabs.count(), 1));
+  await page.keyboard.press("Control+Shift+T");
+  await eventually(async () => assert.equal(await tabs.count(), 2));
+  assert.equal(await selectedIndex(), 0);
+  await page.keyboard.press("Control+Shift+T");
+  await eventually(async () => assert.equal(await tabs.count(), 3));
+  assert.equal(await selectedIndex(), 1);
+  assert.deepEqual(await page.locator(".tab .tab-title").allTextContents(), ["perry", "Pictures", "perry"]);
+});
+
+appTest("Ctrl+H 每個窗格各自顯示隱藏項目、Ctrl+B 開關側邊欄，都存入工作階段", async (page) => {
+  const pane = left(page);
+  await openFolder(page, pane, "Documents");
+  assert.ok(!(await names(pane)).includes("desktop.ini"));
+  await row(pane, "notes.txt").click();
+  await page.keyboard.press("Control+h");
+  await eventually(async () => assert.ok((await names(pane)).includes("desktop.ini")));
+  assert.match(await row(pane, "desktop.ini").getAttribute("class"), /hidden-item/);
+  assert.deepEqual(await selectedNames(pane), ["notes.txt"], "切換時保留選取");
+  assert.match(await status(pane), /顯示隱藏項目/);
+  assert.equal(await focusedPaneIndex(page), 0);
+  await eventually(async () => assert.equal((await savedSession(page)).tabs[0].leftHidden, true));
+  assert.equal((await savedSession(page)).tabs[0].rightHidden, false);
+
+  // 右側窗格不受影響；切到右側再按 Ctrl+H 只影響右側
+  await right(page).locator(".crumb", { hasText: "perry" }).click();
+  await row(right(page), "Documents").dblclick();
+  await expectPath(right(page), `${HOME}\\Documents`);
+  assert.ok(!(await names(right(page))).includes("desktop.ini"));
+  await right(page).locator(".list").focus();
+  await page.keyboard.press("Control+h");
+  await eventually(async () => assert.ok((await names(right(page))).includes("desktop.ini")));
+  await page.keyboard.press("Control+h");
+  await eventually(async () => assert.ok(!(await names(right(page))).includes("desktop.ini")));
+  assert.ok((await names(pane)).includes("desktop.ini"));
+
+  // Ctrl+B 收合／展開側邊欄，焦點不離開清單
+  await page.keyboard.press("Control+b");
+  await sidebar(page).waitFor({ state: "detached" });
+  assert.equal(await focusedPaneIndex(page), 1);
+  await eventually(async () => assert.equal((await savedSession(page)).sidebar.collapsed, true));
+  await page.keyboard.press("Control+b");
+  await sidebar(page).waitFor();
+  assert.equal(await focusedPaneIndex(page), 1);
+  // 分頁列的按鈕也可以，按了焦點仍在清單
+  await page.locator(".sidebar-toggle").click();
+  await sidebar(page).waitFor({ state: "detached" });
+  assert.equal(await focusedPaneIndex(page), 1);
+  // 焦點不在清單上時也能用 Ctrl+B（全域指令）
+  await page.evaluate(() => document.activeElement.blur());
+  await page.keyboard.press("Control+b");
+  await sidebar(page).waitFor();
+});
+
+appTest(
+  "還原工作階段：我的最愛、側邊欄寬度與收合、各窗格的隱藏項目設定",
+  async (page) => {
+    const pane = left(page);
+    await expectPath(pane, `${HOME}\\Documents`);
+    await eventually(async () => assert.ok((await names(pane)).includes("desktop.ini")));
+    assert.deepEqual(await favNames(page), ["報告", "不存在"]);
+    assert.equal(Math.round((await sidebar(page).boundingBox()).width), 260);
+    // 不存在的資料夾：點了顯示原因，留在原處
+    await favItem(page, "不存在").locator(".side-link").click();
+    await eventually(async () => assert.match(await status(pane), /無法開啟/));
+    await expectPath(pane, `${HOME}\\Documents`);
+    // 拖曳邊界調整寬度
+    const handle = await page.locator(".sidebar-resizer").boundingBox();
+    await page.mouse.move(handle.x + 3, handle.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(handle.x + 63, handle.y + 200, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(Math.round((await sidebar(page).boundingBox()).width), 320);
+    await eventually(async () => assert.equal((await savedSession(page)).sidebar.width, 320));
+    assert.equal(await focusedPaneIndex(page), 0);
+  },
+  {
+    config: {
+      session: {
+        tabs: [{ left: `${HOME}\\Documents`, right: HOME, active: "left", leftHidden: true }],
+        selected: 0,
+        favorites: [
+          { name: "報告", path: `${HOME}\\Documents\\Reports` },
+          { name: "不存在", path: "C:\\不存在的資料夾" },
+        ],
+        sidebar: { collapsed: false, width: 260 },
+      },
+    },
+  },
+);
+
+appTest("滑鼠側鍵：在指標所在的窗格上一頁／下一頁", async (page) => {
+  await openFolder(page, left(page), "Documents");
+  await openFolder(page, left(page), "Reports");
+  await right(page).locator(".crumb", { hasText: "perry" }).click();
+  await expectPath(right(page), HOME);
+  const button = (pane, n) =>
+    pane.locator(".list").evaluate((el, n) => {
+      const init = { button: n, bubbles: true, cancelable: true };
+      el.dispatchEvent(new MouseEvent("mousedown", init));
+      return el.dispatchEvent(new MouseEvent("mouseup", init));
+    }, n);
+  // 右側按「上一頁」：只有右側回到下載
+  assert.equal(await button(right(page), 3), false, "側鍵的預設動作要擋掉");
+  await expectPath(right(page), `${HOME}\\Downloads`);
+  await expectPath(left(page), `${HOME}\\Documents\\Reports`);
+  assert.match(await right(page).getAttribute("class"), /active/);
+  assert.equal(await focusedPaneIndex(page), 1);
+  // 左側上一頁、下一頁
+  await button(left(page), 3);
+  await expectPath(left(page), `${HOME}\\Documents`);
+  await button(left(page), 3);
+  await expectPath(left(page), HOME);
+  await button(left(page), 4);
+  await expectPath(left(page), `${HOME}\\Documents`);
+  await expectPath(right(page), `${HOME}\\Downloads`);
+  assert.equal(await focusedPaneIndex(page), 0);
+});
 
 appTest("十萬個項目：虛擬清單只畫看得到的列，捲動與 End/Home/PageDown 正常", async (page) => {
   const pane = left(page);
