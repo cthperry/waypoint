@@ -14,6 +14,24 @@ pub enum Side {
     Right,
 }
 
+/// 清單依哪一欄排序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SortSpec {
+    pub column: SortColumn,
+    pub descending: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TabSnapshot {
@@ -27,6 +45,11 @@ pub struct TabSnapshot {
     /// 右側窗格顯示隱藏項目（Ctrl+H）。
     #[serde(default)]
     pub right_hidden: bool,
+    /// 各窗格的排序；舊版的工作階段沒有這兩個欄位，用預設的名稱遞增。
+    #[serde(default)]
+    pub left_sort: SortSpec,
+    #[serde(default)]
+    pub right_sort: SortSpec,
 }
 
 /// 側邊欄「我的最愛」中的一個資料夾。
@@ -133,7 +156,7 @@ mod tests {
     use super::*;
 
     fn tab(l: &str, r: &str) -> TabSnapshot {
-        TabSnapshot { left: l.into(), right: r.into(), active: Side::Right, left_hidden: false, right_hidden: true }
+        TabSnapshot { left: l.into(), right: r.into(), active: Side::Right, left_hidden: false, right_hidden: true, left_sort: SortSpec::default(), right_sort: SortSpec { column: SortColumn::Size, descending: true } }
     }
 
     fn snapshot(tabs: Vec<TabSnapshot>, selected: usize) -> SessionSnapshot {
@@ -172,6 +195,17 @@ mod tests {
         let snap = store.load().unwrap();
         assert_eq!(snap.selected, 0);
         assert_eq!(snap.tabs[0].active, Side::Left);
+        assert_eq!(snap.tabs[0].left_sort, SortSpec { column: SortColumn::Name, descending: false }, "舊版工作階段沒有排序欄位");
+    }
+
+    #[test]
+    fn sort_settings_are_saved() {
+        let json = r#"{"tabs":[{"left":"a","right":"b","leftSort":{"column":"modified","descending":true},"rightSort":{"column":"type"}}]}"#;
+        let snap: SessionSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snap.tabs[0].left_sort, SortSpec { column: SortColumn::Modified, descending: true });
+        assert_eq!(snap.tabs[0].right_sort, SortSpec { column: SortColumn::Type, descending: false });
+        let back = serde_json::to_string(&snap).unwrap();
+        assert!(back.contains(r#""leftSort":{"column":"modified","descending":true}"#), "{back}");
     }
 
     #[test]

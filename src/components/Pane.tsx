@@ -1,16 +1,30 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
-import { api, type FileEntry, type Listing } from "../api";
+import { api, defaultSort, type FileEntry, type Listing, type SortColumn, type SortSpec } from "../api";
 import { hiddenWhenDiffOnly, markKey, type RowMark } from "../lib/compare";
 import { filterByName } from "../lib/filter";
 import { formatDate, formatSize, typeLabel } from "../lib/format";
 import { createNav, goBack, goForward, samePath, visit, type NavState } from "../lib/navigator";
 import { isArchiveName } from "../lib/preview";
+import { nextSort, sortEntries } from "../lib/sort";
 import { previewApi } from "../previewApi";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { DriveMenu, driveName } from "./DriveMenu";
 import { PreviewOverlay } from "./PreviewOverlay";
 
-export type PaneCommand = "copy" | "move" | "rename" | "delete" | "undoRename" | "extract" | "hash";
+export type PaneCommand =
+  | "copy"
+  | "move"
+  | "rename"
+  | "delete"
+  | "deletePermanently"
+  | "undo"
+  | "redo"
+  | "extract"
+  | "hash"
+  | "clipCopy"
+  | "clipCut"
+  | "paste"
+  | "newFolder";
 
 /** 窗格內部的動作，由指令登錄表（命令面板、快捷鍵、右鍵選單）透過 PaneHandle.run 執行。 */
 export type PaneAction =
@@ -25,7 +39,9 @@ export type PaneAction =
   | "preview"
   | "drives"
   | "open"
-  | "reveal";
+  | "reveal"
+  /** F2：只選一個項目時在清單上改名，否則開批次改名。 */
+  | "rename";
 
 /** 指令判斷能不能用時需要的窗格狀態。 */
 export interface PaneInfo {
@@ -43,6 +59,8 @@ export interface PaneInfo {
   inArchive: boolean;
   /** 選取的資料夾（加入我的最愛用）。 */
   selectedFolders: string[];
+  /** 只選了一個項目（清單上改名用）。 */
+  singleSelection: boolean;
 }
 
 export interface PaneHandle {
@@ -62,6 +80,8 @@ export interface PaneHandle {
   /** 送出檔案指令（壓縮檔內唯讀的檢查在這裡）。 */
   command: (command: PaneCommand) => void;
   info: () => PaneInfo;
+  /** 下次讀取清單後選取 `path`；`rename` 為 true 時接著在清單上直接改名（新增資料夾用）。 */
+  selectOnNextLoad: (path: string, rename?: boolean) => void;
 }
 
 interface Props {
@@ -86,6 +106,26 @@ interface Props {
   menuCommand?: (id: string, hideWhenDisabled?: boolean) => MenuItem | null;
   /** 在路徑列輸入「>」時開啟命令面板。 */
   onOpenPalette?: (query: string) => void;
+  /** 已剪下、等待貼上的項目（鍵為 markKey(路徑)），顯示成半透明。 */
+  cutKeys?: ReadonlySet<string>;
+  /** 起始的排序方式（工作階段還原）。 */
+  initialSort?: SortSpec;
+  onSortChange?: (sort: SortSpec) => void;
+  /** 在清單上直接改名；成功回傳新路徑，失敗丟出錯誤（訊息會顯示在窗格狀態列）。 */
+  onInlineRename?: (path: string, newName: string) => Promise<string>;
+}
+
+const COLUMNS: { column: SortColumn; label: string; className: string }[] = [
+  { column: "name", label: "名稱", className: "col-name" },
+  { column: "modified", label: "修改日期", className: "col-date" },
+  { column: "type", label: "類型", className: "col-type" },
+  { column: "size", label: "大小", className: "col-size" },
+];
+
+/** 改名時預先選取的範圍：檔案不含副檔名（和檔案總管相同）。 */
+function stemLength(name: string, isDir: boolean) {
+  const dot = name.lastIndexOf(".");
+  return isDir || dot <= 0 ? name.length : dot;
 }
 
 /** 拖曳資料夾（到側邊欄的我的最愛）用的資料格式。 */
@@ -110,6 +150,10 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     onShortcut,
     menuCommand,
     onOpenPalette,
+    cutKeys,
+    initialSort,
+    onSortChange,
+    onInlineRename,
   } = props;
   const [nav, setNav] = useState<NavState>(() => createNav(initialPath));
   const [listing, setListing] = useState<Listing | null>(null);
@@ -126,6 +170,13 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const [driveMenu, setDriveMenu] = useState<{ x: number; y: number } | null>(null);
   const driveButtonRef = useRef<HTMLButtonElement>(null);
   const [previewing, setPreviewing] = useState(false);
+  const [sort, setSort] = useState<SortSpec>(initialSort ?? defaultSort);
+  // 清單上直接改名：正在改的項目與輸入框內容。
+  const [editing, setEditing] = useState<{ path: string; text: string } | null>(null);
+  const editRef = useRef<HTMLInputElement>(null);
+  const committing = useRef(false);
+  // 結束改名時焦點回到清單會觸發輸入框的 blur；這時不要再送出一次。
+  const skipBlur = useRef(false);
 
   const listRef = useRef<HTMLDivElement>(null);
   const pathRef = useRef<HTMLInputElement>(null);
@@ -137,21 +188,26 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
   const pendingReveal = useRef<string | null>(null);
   const showHiddenRef = useRef(showHidden);
   showHiddenRef.current = showHidden;
+  const pendingRename = useRef(false);
+  const keepCursorOn = useRef<string | null>(null);
 
+  // 排序只在清單或排序方式改變時重算；篩選另外處理，打字時不必重新排序。
+  const sorted = useMemo(() => sortEntries(listing?.entries ?? [], sort), [listing, sort]);
   const entries = useMemo(() => {
-    const matched = filterByName(listing?.entries ?? [], filter);
+    const matched = filterByName(sorted, filter);
     if (!hideSame || !compareMarks) return matched;
     return matched.filter((e) => !hiddenWhenDiffOnly(compareMarks.get(markKey(e.path))));
-  }, [listing, filter, hideSame, compareMarks]);
+  }, [sorted, filter, hideSame, compareMarks]);
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
 
   const showStatus = useCallback((text: string) => setStatus(text), []);
 
-  // 壓縮檔內唯讀：移動、改名、刪除直接擋下；複製（F5）會解壓縮到另一側。
+  // 壓縮檔內唯讀：移動、改名、刪除、剪貼簿直接擋下；複製（F5）會解壓縮到另一側。
   const inArchive = listing?.archive != null;
+  const READ_ONLY: PaneCommand[] = ["move", "rename", "delete", "deletePermanently", "clipCopy", "clipCut", "paste", "newFolder"];
   const onCommand = (command: PaneCommand) => {
-    if (inArchive && (command === "move" || command === "rename" || command === "delete")) {
+    if (inArchive && READ_ONLY.includes(command)) {
       setStatus("壓縮檔內為唯讀，只能用 F5 複製（解壓縮）到另一側");
       return;
     }
@@ -207,12 +263,21 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     [navigate],
   );
 
-  // 搜尋結果跳過來時，等清單載入後選取目標並捲到畫面中間。
+  // 搜尋結果跳過來、新增資料夾或改名後，等清單載入後選取目標並捲到畫面中間。
   useEffect(() => {
     const target = pendingReveal.current;
     if (!target || !listing) return;
     pendingReveal.current = null;
+    const rename = pendingRename.current;
+    pendingRename.current = false;
     const index = entries.findIndex((e) => samePath(e.path, target));
+    if (index < 0 && filter) {
+      // 新項目被篩選條件擋住時先清掉篩選，下一次重算後再選。
+      pendingReveal.current = target;
+      pendingRename.current = rename;
+      setFilter("");
+      return;
+    }
     if (index < 0) {
       setStatus("找不到這個項目（可能是隱藏檔，或已被移動、刪除）");
       return;
@@ -225,7 +290,30 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       el.scrollTop = Math.max(0, index * ROW - el.clientHeight / 2);
       el.focus();
     }
-  }, [listing, entries]);
+    if (rename) setEditing({ path: entries[index].path, text: entries[index].name });
+  }, [listing, entries, filter]);
+
+  // 換排序方式後游標留在原本的項目上。
+  useEffect(() => {
+    const keep = keepCursorOn.current;
+    if (!keep) return;
+    keepCursorOn.current = null;
+    const index = entries.findIndex((e) => e.path === keep);
+    if (index >= 0) {
+      setCursor(index);
+      setAnchor(index);
+      ensureVisible(index);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entries]);
+
+  const changeSort = (column: SortColumn) => {
+    keepCursorOn.current = entries[cursor]?.path ?? null;
+    const next = nextSort(sort, column);
+    setSort(next);
+    onSortChange?.(next);
+    listRef.current?.focus();
+  };
   const refresh = useCallback(async () => {
     await load(navRef.current.path, (p) => ({ ...navRef.current, path: p }), true);
   }, [load]);
@@ -339,9 +427,48 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       run: (action: PaneAction) => actionsRef.current[action](),
       command: (command: PaneCommand) => commandRef.current(command),
       info: () => infoRef.current(),
+      selectOnNextLoad: (path: string, rename = false) => {
+        pendingReveal.current = path;
+        pendingRename.current = rename;
+      },
     }),
     [selectedPaths, refresh, showStatus, navigate, reveal],
   );
+
+  const startRename = (entry: FileEntry | undefined) => {
+    if (!entry) return;
+    if (inArchive) {
+      setStatus("壓縮檔內為唯讀，不能改名");
+      return;
+    }
+    const index = entries.indexOf(entry);
+    if (index >= 0) ensureVisible(index);
+    setEditing({ path: entry.path, text: entry.name });
+  };
+
+  const finishEditing = () => {
+    skipBlur.current = true;
+    setEditing(null);
+    listRef.current?.focus();
+    skipBlur.current = false;
+  };
+
+  /** 確定改名：名稱沒變就結束；失敗時顯示原因並留在輸入框。 */
+  const commitRename = async () => {
+    if (!editing || committing.current) return;
+    const entry = entries.find((e) => e.path === editing.path);
+    if (!entry || editing.text === entry.name || !onInlineRename) return finishEditing();
+    committing.current = true;
+    try {
+      await onInlineRename(entry.path, editing.text);
+      finishEditing();
+    } catch (e) {
+      setStatus((e as Error).message);
+      requestAnimationFrame(() => editRef.current?.focus());
+    } finally {
+      committing.current = false;
+    }
+  };
 
   const ensureVisible = (index: number) => {
     const el = listRef.current;
@@ -515,6 +642,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     preview: () => entries[cursor] && setPreviewing(true),
     drives: openDriveMenu,
     open: () => open(firstSelected ?? entries[cursor]),
+    rename: () => (selected.size === 1 ? startRename(firstSelected) : onCommand("rename")),
     reveal: () =>
       void api.revealItem(firstSelected?.path ?? nav.path).catch((e) => setStatus(`無法開啟：${(e as Error).message}`)),
   };
@@ -531,6 +659,7 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
     selectionIsArchive,
     inArchive,
     selectedFolders: entries.filter((x) => selected.has(x.path) && x.isDir).map((x) => x.path),
+    singleSelection: selected.size === 1,
   });
 
   // 右鍵選單：指令來自登錄表（名稱、快捷鍵、能不能用都和命令面板一致）。
@@ -546,7 +675,9 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
       : []),
     ...fromRegistry(["file.extract", "hideWhenDisabled"]),
     { separator: true },
-    ...fromRegistry("file.copy", "file.move", "file.rename", "file.delete"),
+    ...fromRegistry("edit.cut", "edit.copy", "edit.paste"),
+    { separator: true },
+    ...fromRegistry("file.copy", "file.move", "file.renameOne", "file.rename", "file.newFolder", "file.delete", "file.deletePermanently"),
     { separator: true },
     ...fromRegistry("file.copyPath", "file.hash", "file.reveal", "fav.add", "nav.refresh"),
   ];
@@ -675,11 +806,26 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
         />
       </div>
 
-      <div className="list-header">
-        <span className="col-name">名稱</span>
-        <span className="col-date">修改日期</span>
-        <span className="col-type">類型</span>
-        <span className="col-size">大小</span>
+      <div className="list-header" role="row">
+        {COLUMNS.map(({ column, label, className }) => {
+          const current = sort.column === column;
+          return (
+            <button
+              key={column}
+              type="button"
+              role="columnheader"
+              className={`${className} sort-header${current ? " sorted" : ""}`}
+              aria-sort={current ? (sort.descending ? "descending" : "ascending") : "none"}
+              title={`依${label}排序（再按一次反轉）`}
+              tabIndex={-1}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => changeSort(column)}
+            >
+              {label}
+              {current && <span className="sort-arrow">{sort.descending ? "▼" : "▲"}</span>}
+            </button>
+          );
+        })}
       </div>
 
       <div
@@ -698,10 +844,12 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
             const index = start + offset;
             const isSelected = selected.has(entry.path);
             const mark = compareMarks?.get(markKey(entry.path));
+            const isCut = cutKeys?.has(markKey(entry.path));
+            const isEditing = editing?.path === entry.path;
             return (
               <div
                 key={entry.path}
-                className={`row${isSelected ? " selected" : ""}${index === cursor && active ? " cursor" : ""}${entry.hidden ? " hidden-item" : ""}${mark ? ` cmp-${mark.status}` : ""}`}
+                className={`row${isSelected ? " selected" : ""}${index === cursor && active ? " cursor" : ""}${entry.hidden ? " hidden-item" : ""}${isCut ? " cut" : ""}${mark ? ` cmp-${mark.status}` : ""}`}
                 title={mark?.title}
                 style={{ top: index * ROW, height: ROW }}
                 onMouseDown={(e) => {
@@ -725,7 +873,39 @@ export const Pane = forwardRef<PaneHandle, Props>(function Pane(props, ref) {
               >
                 <span className="col-name">
                   <span className={`icon ${entry.isDir ? "icon-dir" : "icon-file"}`} aria-hidden />
-                  {entry.name}
+                  {isEditing ? (
+                    <input
+                      ref={editRef}
+                      className="rename-input"
+                      aria-label="新名稱"
+                      value={editing.text}
+                      spellCheck={false}
+                      autoFocus
+                      onFocus={(e) => {
+                        if (e.currentTarget.dataset.selected) return;
+                        e.currentTarget.dataset.selected = "1";
+                        e.currentTarget.setSelectionRange(0, stemLength(entry.name, entry.isDir));
+                      }}
+                      onChange={(e) => setEditing({ path: entry.path, text: e.target.value })}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      onBlur={() => {
+                        if (!skipBlur.current) void commitRename();
+                      }}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void commitRename();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          finishEditing();
+                        }
+                      }}
+                    />
+                  ) : (
+                    entry.name
+                  )}
                   {entry.isLink && <span className="link-badge">連結</span>}
                 </span>
                 <span className="col-date">{formatDate(entry.modified)}</span>

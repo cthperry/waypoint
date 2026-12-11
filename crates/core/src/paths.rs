@@ -51,6 +51,11 @@ pub fn breadcrumbs(path: &Path) -> Vec<Crumb> {
     crumbs
 }
 
+/// 是否為磁碟根目錄（或 Unix 的 /）。
+pub fn is_root(path: &Path) -> bool {
+    normalize(path).parent().is_none()
+}
+
 /// 分頁標題用的名稱：資料夾名稱，根目錄則用整個路徑。
 pub fn display_name(path: &Path) -> String {
     let full = normalize(path);

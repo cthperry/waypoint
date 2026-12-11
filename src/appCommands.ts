@@ -167,7 +167,17 @@ export function buildCommands(d: CommandDeps): AppCommand[] {
       enabled: when((i) => i.hasSelection),
       run: paneCommand("move"),
     },
-    { id: "file.rename", title: "批次改名", category: "檔案", keys: ["F2"], keywords: ["rename"], run: paneCommand("rename") },
+    {
+      id: "file.renameOne",
+      title: "改名",
+      category: "檔案",
+      keys: ["F2"],
+      keywords: ["rename"],
+      enabled: when((i) => i.singleSelection),
+      run: (ctx) => ctx.source?.run("rename"),
+    },
+    { id: "file.rename", title: "批次改名", category: "檔案", keywords: ["rename", "batch"], run: paneCommand("rename") },
+    { id: "file.newFolder", title: "新增資料夾", category: "檔案", keys: ["Ctrl+Shift+N"], keywords: ["new folder", "mkdir"], enabled: when((i) => !i.inArchive), run: paneCommand("newFolder") },
     {
       id: "file.delete",
       title: "刪除到資源回收筒",
@@ -177,7 +187,22 @@ export function buildCommands(d: CommandDeps): AppCommand[] {
       enabled: when((i) => i.hasSelection),
       run: paneCommand("delete"),
     },
-    { id: "file.undoRename", title: "復原改名", category: "檔案", keys: ["Ctrl+Z"], keywords: ["undo"], run: paneCommand("undoRename") },
+    {
+      id: "file.deletePermanently",
+      title: "永久刪除",
+      category: "檔案",
+      keys: ["Shift+Delete"],
+      keywords: ["delete", "permanent"],
+      enabled: when((i) => i.hasSelection),
+      run: paneCommand("deletePermanently"),
+    },
+
+    // ---- 編輯 ----
+    { id: "edit.cut", title: "剪下", category: "編輯", keys: ["Ctrl+X"], keywords: ["cut"], enabled: when((i) => i.hasSelection), run: paneCommand("clipCut") },
+    { id: "edit.copy", title: "複製", category: "編輯", keys: ["Ctrl+C"], keywords: ["copy", "clipboard"], enabled: when((i) => i.hasSelection), run: paneCommand("clipCopy") },
+    { id: "edit.paste", title: "貼上", category: "編輯", keys: ["Ctrl+V"], keywords: ["paste"], enabled: when((i) => !i.inArchive), run: paneCommand("paste") },
+    { id: "edit.undo", title: "復原", category: "編輯", keys: ["Ctrl+Z"], keywords: ["undo"], run: paneCommand("undo") },
+    { id: "edit.redo", title: "重做", category: "編輯", keys: ["Ctrl+Y", "Ctrl+Shift+Z"], keywords: ["redo"], run: paneCommand("redo") },
     { id: "file.copyPath", title: "複製路徑", category: "檔案", keys: ["Ctrl+Shift+C"], keywords: ["copy path"], run: (ctx) => ctx.source?.run("copyPath") },
     {
       id: "file.hash",
