@@ -1,7 +1,8 @@
 //! 執行查詢：先用最長的字面片段在整條名稱池裡 memmem 找候選，再逐一確認其他條件，
 //! 沒有可用的片段時（只有篩選條件）就平行掃過全部項目。
 //!
-//! 排序：名稱完全相同 → 名稱開頭相符 → 其他；同一級再依路徑深度、名稱長度。
+//! 排序：名稱完全相同 → 名稱開頭相符 → 其他；同一級先看常用程度（開啟次數與最近開啟時間，
+//! 見 [`super::frecency`]），再依路徑深度、名稱長度。
 
 use super::index::{strip_root, RootIndex};
 use super::pinyin_key::{self, KeyMatch};
@@ -9,8 +10,8 @@ use super::query::{glob, Kind, Query, Term};
 use memchr::memmem::Finder;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -23,11 +24,16 @@ pub struct SearchOptions {
     /// 大小／日期條件需要、但索引裡沒有（MFT 建立的索引）時，一次查詢最多讀幾個項目的檔案系統資訊。
     /// 讀過的會記在索引裡，之後的查詢不必再讀。
     pub stat_budget: usize,
+    /// 常用項目的完整路徑與加權等級（0 最常用，最大 [`NO_BOOST`] - 1），排序時排在同一比對等級的前面。
+    pub boost: Vec<(String, u8)>,
 }
+
+/// 沒有加權的項目的等級。
+pub const NO_BOOST: u8 = 15;
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        Self { limit: 500, zhuyin: false, scope: None, stat_budget: 20_000 }
+        Self { limit: 500, zhuyin: false, scope: None, stat_budget: 20_000, boost: Vec::new() }
     }
 }
 
@@ -130,6 +136,8 @@ struct Plan<'a> {
     terms: Vec<Prepared>,
     zhuyin: bool,
     scope: Option<u32>,
+    /// 這個索引裡的常用項目（依編號排序）與等級。
+    boosts: Vec<(u32, u8)>,
     budget: &'a AtomicIsize,
     incomplete: &'a AtomicBool,
 }
@@ -138,6 +146,9 @@ impl Plan<'_> {
     /// 符合時回傳排序鍵（越小越前面），鍵的最低 32 位元是項目編號。
     fn check(&self, id: u32) -> Option<u64> {
         let idx = self.idx;
+        if idx.is_dead(id) {
+            return None;
+        }
         let is_dir = idx.is_dir(id);
         match self.q.kind {
             Some(Kind::Dir) if !is_dir => return None,
@@ -181,9 +192,13 @@ impl Plan<'_> {
             }
         }
         let class = class.unwrap_or(2) as u64;
-        let depth = (idx.depth(id) as u64).min(0xFFF);
+        let boost = match self.boosts.is_empty() {
+            true => NO_BOOST,
+            false => self.boosts.binary_search_by_key(&id, |b| b.0).map_or(NO_BOOST, |k| self.boosts[k].1),
+        } as u64;
+        let depth = (idx.depth(id) as u64).min(0x3FF);
         let len = (idx.lower_name(id).len() as u64).min(0xFFFF);
-        Some(class << 62 | depth << 50 | len << 34 | id as u64)
+        Some(class << 62 | boost << 58 | depth << 48 | len << 32 | id as u64)
     }
 
     /// 大小與修改時間；需要讀檔案系統但額度用完時回傳 None 並標記結果不完整。
@@ -339,8 +354,25 @@ fn resolve_scope(idx: &RootIndex, scope: Option<&str>) -> Scope {
     }
 }
 
-/// 在多個索引裡搜尋。
-pub fn search(roots: &[Arc<RootIndex>], query: &Query, opts: &SearchOptions) -> SearchResult {
+/// 常用項目對應到這個索引的編號（依編號排序）。
+fn resolve_boosts(idx: &RootIndex, boost: &[(String, u8)]) -> Vec<(u32, u8)> {
+    let mut out: Vec<(u32, u8)> = boost
+        .iter()
+        .filter_map(|(path, rank)| match idx.locate(path) {
+            Some(Some(id)) => Some((id, (*rank).min(NO_BOOST))),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup_by_key(|b| b.0);
+    out
+}
+
+/// 在多個索引裡搜尋。`roots` 可以是 `Arc<RootIndex>`、讀取鎖或任何指向索引的參考。
+pub fn search<R>(roots: &[R], query: &Query, opts: &SearchOptions) -> SearchResult
+where
+    R: Deref<Target = RootIndex> + Sync,
+{
     let mut result = SearchResult { scope_indexed: opts.scope.is_none(), ..Default::default() };
     let mut ranked: Vec<(u64, usize)> = Vec::new();
     let budget = AtomicIsize::new(opts.stat_budget.min(isize::MAX as usize) as isize);
@@ -361,6 +393,7 @@ pub fn search(roots: &[Arc<RootIndex>], query: &Query, opts: &SearchOptions) -> 
             terms: query.terms.iter().map(|t| prepare(t, opts.zhuyin)).collect(),
             zhuyin: opts.zhuyin,
             scope,
+            boosts: resolve_boosts(idx, &opts.boost),
             budget: &budget,
             incomplete: &incomplete,
         };
@@ -396,6 +429,7 @@ mod tests {
     use super::super::index::{BuildMethod, IndexBuilder, NewEntry, NONE};
     use super::super::query::{parse, Clock};
     use super::*;
+    use std::sync::Arc;
 
     const CLOCK: Clock = Clock { now_ms: 1_780_000_000_000, utc_offset_minutes: 480 };
     const JAN_2026: i64 = 1_767_225_600_000; // 2026-01-01 00:00 UTC
@@ -561,37 +595,8 @@ mod tests {
     #[ignore]
     fn bench_two_million() {
         use std::time::Instant;
-        let words = [
-            "report", "photo", "invoice", "readme", "config", "data", "backup", "project", "notes", "summary", "報告",
-            "會議紀錄", "照片", "合約", "src", "lib", "index", "test", "draft", "final",
-        ];
-        let exts = ["pdf", "docx", "jpg", "png", "txt", "rs", "ts", "json", "xlsx", "md"];
         let t = Instant::now();
-        let mut b = IndexBuilder::new("C:\\", '\\');
-        b.reserve(2_000_000, 40_000_000);
-        let mut dirs = vec![NONE];
-        let mut seed: u64 = 42;
-        let mut rnd = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for i in 0..2_000_000u32 {
-            let r = rnd();
-            let parent = dirs[(r % dirs.len() as u64) as usize];
-            let w1 = words[(r >> 8) as usize % words.len()];
-            let w2 = words[(r >> 16) as usize % words.len()];
-            if i % 12 == 0 {
-                let name = format!("{w1}_{w2}_{i}");
-                dirs.push(b.push(parent, &dir(&name)));
-            } else {
-                let ext = exts[(r >> 24) as usize % exts.len()];
-                let name = format!("{w1} {w2} {i}.{ext}");
-                b.push(parent, &file(&name, r % 50_000_000, JAN_2026 - (r % 1000) as i64 * 86_400_000));
-            }
-        }
-        let idx = Arc::new(b.finish(BuildMethod::Walk));
+        let idx = Arc::new(super::super::testutil::synthetic(2_000_000));
         println!(
             "建立 {} 筆：{:?}，約 {} MB，含中文 {} 筆",
             idx.len(),

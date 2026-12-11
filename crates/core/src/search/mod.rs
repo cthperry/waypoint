@@ -6,19 +6,30 @@
 //! - [`query`]：搜尋語法解析。
 //! - [`engine`]：執行查詢與排序。
 //! - [`pinyin_key`]：中文名稱的拼音與注音比對。
-//!
-//! 尚未做：USN 日誌增量更新、索引存檔（每次啟動都要重建）。
+//! - [`store`]：索引存檔與載入（自訂二進位格式，含版本與檢查碼）。
+//! - [`usn`]：NTFS 變更日誌增量更新；[`watch`]：其他索引用資料夾監看增量更新。
+//! - [`frecency`]：常用項目（開啟次數與最近開啟時間）加權。
+//! - [`service`]：整合以上：啟動時載入存檔、背景更新、即時套用變更、定時存檔。
 
 pub mod engine;
+pub mod frecency;
 pub mod index;
 pub mod mft;
 pub mod pinyin_key;
 pub mod query;
+pub mod service;
+pub mod store;
+pub mod usn;
 pub mod walk;
+pub mod watch;
+
+#[cfg(test)]
+pub(crate) mod testutil;
 
 pub use engine::{search, Hit, SearchOptions, SearchResult};
 pub use index::{BuildMethod, RootIndex};
 pub use query::{parse, Clock, Query};
+pub use service::{Service, SearchStatus};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};

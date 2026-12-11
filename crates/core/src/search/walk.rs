@@ -84,6 +84,31 @@ fn visit<'s>(
     }
 }
 
+/// 單一路徑目前的狀態（不跟隨連結）。名稱取自路徑的最後一段。
+pub(crate) fn describe(path: &Path) -> io::Result<Child> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let modified =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+    #[cfg(windows)]
+    let (is_dir, hidden, descend) = {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        const DIRECTORY: u32 = 0x10;
+        const REPARSE: u32 = 0x400;
+        let attrs = meta.file_attributes();
+        let is_dir = attrs & DIRECTORY != 0;
+        (is_dir, attrs & (HIDDEN | SYSTEM) != 0, is_dir && attrs & REPARSE == 0)
+    };
+    #[cfg(not(windows))]
+    let (is_dir, hidden, descend) = {
+        let is_dir = meta.is_dir();
+        (is_dir, name.starts_with('.'), is_dir && !meta.file_type().is_symlink())
+    };
+    Ok(Child { size: (!is_dir).then_some(meta.len()), modified, is_dir, hidden, descend, name })
+}
+
 #[cfg(not(windows))]
 pub(crate) fn read_children(dir: &Path) -> io::Result<Vec<Child>> {
     use std::time::UNIX_EPOCH;
