@@ -169,6 +169,7 @@ select:focus {
 }
 
 .pane {
+  container-type: inline-size;
   display: grid;
   grid-template-rows: auto auto 1fr auto;
   min-width: 0;
@@ -230,7 +231,8 @@ select:focus {
 }
 
 .filter-input {
-  width: 190px;
+  /* 窗格變窄（例如開著側邊欄）時先縮篩選框，把空間留給路徑列 */
+  width: clamp(110px, 100cqw - 500px, 190px);
   height: 28px;
   margin-left: 4px;
 }
@@ -643,4 +645,63 @@ select:focus {
 .preview-row em {
   font-style: normal;
   margin-left: 6px;
+}
+
+/* 欄位標題：點一下排序，再點一次反轉 */
+.sort-header {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  height: 100%;
+}
+
+.sort-header:hover {
+  color: var(--text, inherit);
+}
+
+.sort-header.sorted {
+  font-weight: 600;
+}
+
+.sort-header.col-size {
+  text-align: right;
+}
+
+.sort-arrow {
+  margin-left: 4px;
+  font-size: 9px;
+}
+
+/* 剪下等待貼上的項目 */
+.row.cut {
+  opacity: 0.45;
+}
+
+/* 清單上直接改名 */
+.rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  font: inherit;
+}
+
+.danger-button {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.delete-holders {
+  margin: 6px 0 0;
+  padding-left: 18px;
 }

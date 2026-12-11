@@ -1,34 +1,90 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  type Drive,
+  type Place,
+  defaultSort,
   type ConflictPolicy,
-  type RenameJournal,
   type RenameRules,
   type SessionSnapshot,
   type Side,
+  type SortSpec,
   type TransferKind,
+  type TransferOutcome,
 } from "./api";
 import { CompareBar } from "./components/CompareBar";
 import { ConflictDialog } from "./components/ConflictDialog";
 import { HashDialog } from "./components/HashDialog";
-import { Pane, type PaneCommand, type PaneHandle } from "./components/Pane";
+import { FOLDER_DRAG_TYPE, Pane, type PaneCommand, type PaneHandle } from "./components/Pane";
 import { PreviewPanel } from "./components/PreviewPanel";
 import { extractToOther } from "./components/archiveActions";
 import { RenameDialog } from "./components/RenameDialog";
 import { ToolsStatus } from "./components/ToolsStatus";
 import { useDualPaneTools } from "./components/useDualPaneTools";
+import { useFileOps } from "./components/useFileOps";
 import { SearchPanel } from "./components/SearchPanel";
 import { samePath } from "./lib/navigator";
+import { buildCommands, type AppCommand, type CommandContext } from "./appCommands";
+import { CommandPalette } from "./components/CommandPalette";
+import type { MenuItem } from "./components/ContextMenu";
+import { Sidebar } from "./components/Sidebar";
+import { findByKey, pushRecent, shortcutLabel } from "./lib/commands";
+import {
+  addFavorite,
+  defaultFavoriteName,
+  indexOfFavorite,
+  moveFavorite,
+  pushClosed,
+  removeFavorite,
+  renameFavorite,
+  undoRemoval,
+  type Favorite,
+  type Removal,
+} from "./lib/favorites";
 
 interface Tab {
   id: number;
   left: string;
   right: string;
   active: Side;
+  /** 各窗格是否顯示隱藏項目（Ctrl+H）。 */
+  leftHidden: boolean;
+  rightHidden: boolean;
+  leftSort: SortSpec;
+  rightSort: SortSpec;
 }
 
+type TabState = Omit<Tab, "id">;
+
 let nextId = 1;
-const newTab = (left: string, right: string, active: Side = "left"): Tab => ({ id: nextId++, left, right, active });
+const newTab = (
+  left: string,
+  right: string,
+  active: Side = "left",
+  leftHidden = false,
+  rightHidden = false,
+  leftSort: SortSpec = defaultSort,
+  rightSort: SortSpec = defaultSort,
+): Tab => ({ id: nextId++, left, right, active, leftHidden, rightHidden, leftSort, rightSort });
+const hiddenKey = (side: Side) => (side === "left" ? "leftHidden" : "rightHidden");
+
+/** 最近關閉的分頁（Ctrl+Shift+T），記住原本的位置。 */
+interface ClosedTab {
+  tab: TabState;
+  index: number;
+}
+
+const DEFAULT_SIDEBAR = { collapsed: false, width: 200 };
+const RECENT_KEY = "perry.palette.recent";
+
+function loadRecent(): string[] {
+  try {
+    const list = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
+    return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
 const other = (side: Side): Side => (side === "left" ? "right" : "left");
 
 function folderName(path: string) {
@@ -48,7 +104,6 @@ export function App() {
   const [selected, setSelected] = useState(0);
   const [job, setJob] = useState<string>("就緒");
   const [busy, setBusy] = useState(false);
-  const [journal, setJournal] = useState<RenameJournal | null>(null);
   const [modal, setModal] = useState<Modal>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const panes = useRef(new Map<string, PaneHandle>());
@@ -59,6 +114,17 @@ export function App() {
   const [previewPanel, setPreviewPanel] = useState(false);
   const [panelPath, setPanelPath] = useState<string | null>(null);
   const cursors = useRef(new Map<string, string | null>());
+  // 側邊欄與我的最愛（存在工作階段裡）
+  const [favorites, setFavorites] = useState<Favorite[]>([]);
+  const [sidebar, setSidebar] = useState(DEFAULT_SIDEBAR);
+  const [removal, setRemoval] = useState<Removal | null>(null);
+  const [places, setPlaces] = useState<Place[]>([]);
+  const [drives, setDrives] = useState<Drive[]>([]);
+  // Ctrl+Shift+T：最近關閉的分頁
+  const [closedTabs, setClosedTabs] = useState<ClosedTab[]>([]);
+  // 命令面板：開啟時記住對哪個窗格執行
+  const [palette, setPalette] = useState<{ ctx: CommandContext; query: string } | null>(null);
+  const [recent, setRecent] = useState<string[]>(loadRecent);
 
   // 啟動：還原上次的分頁，沒有就開一個家目錄 + 下載的分頁。
   useEffect(() => {
@@ -75,12 +141,23 @@ export function App() {
         session = null;
       }
       if (session && session.tabs.length > 0) {
-        setTabs(session.tabs.map((t) => newTab(t.left, t.right, t.active)));
+        setTabs(session.tabs.map((t) => newTab(t.left, t.right, t.active, !!t.leftHidden, !!t.rightHidden, t.leftSort ?? defaultSort, t.rightSort ?? defaultSort)));
         setSelected(session.selected);
       } else {
         setTabs([newTab(defaults.current.home, defaults.current.downloads)]);
       }
+      if (session?.favorites) setFavorites(session.favorites);
+      if (session?.sidebar) setSidebar({ ...DEFAULT_SIDEBAR, ...session.sidebar });
     })();
+    api.userPlaces().then(setPlaces, () => {});
+  }, []);
+
+  // 磁碟清單（側邊欄與命令面板用）：啟動時讀一次，視窗重新取得焦點時更新（可能插拔了隨身碟）。
+  useEffect(() => {
+    const load = () => void api.listDrives().then(setDrives, () => {});
+    load();
+    window.addEventListener("focus", load);
+    return () => window.removeEventListener("focus", load);
   }, []);
 
   // 分頁或路徑有變就存起來（延遲一下合併連續的變動）。
@@ -88,11 +165,16 @@ export function App() {
     if (!tabs) return;
     const timer = setTimeout(() => {
       api
-        .saveSession({ tabs: tabs.map(({ left, right, active }) => ({ left, right, active })), selected })
+        .saveSession({
+          tabs: tabs.map(({ left, right, active, leftHidden, rightHidden, leftSort, rightSort }) => ({ left, right, active, leftHidden, rightHidden, leftSort, rightSort })),
+          selected,
+          favorites,
+          sidebar,
+        })
         .catch(() => {});
     }, 400);
     return () => clearTimeout(timer);
-  }, [tabs, selected]);
+  }, [tabs, selected, favorites, sidebar]);
 
   useEffect(() => {
     const unlisten = api.onTransferProgress((id, p) => {
@@ -129,7 +211,9 @@ export function App() {
   const addTab = useCallback(() => {
     if (!tabs) return;
     const base = tabs[selected];
-    const created = base ? newTab(base.left, base.right, base.active) : newTab(defaults.current.home, defaults.current.downloads);
+    const created = base
+      ? newTab(base.left, base.right, base.active, base.leftHidden, base.rightHidden, base.leftSort, base.rightSort)
+      : newTab(defaults.current.home, defaults.current.downloads);
     setTabs([...tabs, created]);
     setSelected(tabs.length);
   }, [tabs, selected]);
@@ -137,12 +221,25 @@ export function App() {
   const closeTab = useCallback(
     (index: number) => {
       if (!tabs || tabs.length <= 1) return;
+      const { id: _id, ...closed } = tabs[index];
+      setClosedTabs((stack) => pushClosed(stack, { tab: closed, index }));
       const next = tabs.filter((_, i) => i !== index);
       setTabs(next);
       setSelected(index < selected || selected >= next.length ? Math.max(0, selected - 1) : selected);
     },
     [tabs, selected],
   );
+
+  /** Ctrl+Shift+T：在原本的位置重新開啟最近關閉的分頁（兩側路徑與隱藏項目設定都還原）。 */
+  const reopenTab = useCallback(() => {
+    const last = closedTabs.at(-1);
+    if (!tabs || !last) return;
+    const { left, right, active, leftHidden, rightHidden, leftSort, rightSort } = last.tab;
+    const at = Math.min(last.index, tabs.length);
+    setClosedTabs(closedTabs.slice(0, -1));
+    setTabs([...tabs.slice(0, at), newTab(left, right, active, leftHidden, rightHidden, leftSort, rightSort), ...tabs.slice(at)]);
+    setSelected(at);
+  }, [tabs, closedTabs]);
 
   /** 重新整理所有正在顯示這些資料夾的窗格（含其他分頁）。 */
   const refreshFolders = useCallback(
@@ -174,6 +271,61 @@ export function App() {
       }),
     );
 
+  /** 在狀態列顯示進度與「取消」按鈕執行一個背景作業（複製、移動、刪除共用）。 */
+  const runJob = async <T,>(label: string, work: (id: number) => Promise<T>): Promise<T> => {
+    const id = ++transferSeq.current;
+    activeTransfer.current = { id, label };
+    setBusy(true);
+    setJob(`${label}中…`);
+    try {
+      return await work(id);
+    } finally {
+      activeTransfer.current = null;
+      setBusy(false);
+    }
+  };
+
+  /** 複製或移動：同名時詢問、顯示進度與結果。取消或失敗時回傳 null。 */
+  const transferPaths = async (
+    kind: TransferKind,
+    sources: string[],
+    destination: string,
+    focus: PaneHandle,
+  ): Promise<TransferOutcome | null> => {
+    const label = kind === "copy" ? "複製" : "移動";
+    let policy: ConflictPolicy = "keepBoth";
+    const verify = kind === "copy" && tools.verifyCopies;
+    try {
+      const conflicts = await api.countConflicts({ kind, sources, destination, policy });
+      if (conflicts > 0) {
+        const chosen = await askConflict(conflicts, folderName(destination));
+        // 對話框關閉後焦點回到清單，鍵盤才能繼續操作。
+        focus.focus();
+        if (!chosen) return null;
+        policy = chosen;
+      }
+    } catch (e) {
+      setJob(`無法${label}：${(e as Error).message}`);
+      return null;
+    }
+
+    try {
+      const result = await runJob(label, (id) => api.runTransfer(id, { kind, sources, destination, policy, verify }));
+      let summary = `已${label}：成功 ${result.succeeded}`;
+      if (verify && result.verified) summary += `（已驗證 ${result.verified}）`;
+      if (result.skipped > 0) summary += `，略過 ${result.skipped}`;
+      if (result.errors.length > 0) summary += `，失敗 ${result.errors.length}（${result.errors[0]}）`;
+      if (result.cancelled) summary += "，其餘已取消";
+      setJob(summary);
+      return result;
+    } catch (e) {
+      setJob(`${label}失敗：${(e as Error).message}`);
+      return null;
+    } finally {
+      ops.syncJournal();
+    }
+  };
+
   const transfer = async (kind: TransferKind, source: PaneHandle, target: PaneHandle) => {
     const sources = source.selectedPaths();
     if (sources.length === 0) {
@@ -185,63 +337,11 @@ export function App() {
       source.showStatus("兩側是同一個資料夾，不需要移動");
       return;
     }
-    const label = kind === "copy" ? "複製" : "移動";
-    let policy: ConflictPolicy = "keepBoth";
-    const verify = kind === "copy" && tools.verifyCopies;
-    try {
-      const conflicts = await api.countConflicts({ kind, sources, destination, policy });
-      if (conflicts > 0) {
-        const chosen = await askConflict(conflicts, folderName(destination));
-        // 對話框關閉後焦點回到來源清單，鍵盤才能繼續操作。
-        source.focus();
-        if (!chosen) return;
-        policy = chosen;
-      }
-    } catch (e) {
-      setJob(`無法${label}：${(e as Error).message}`);
-      return;
-    }
-
-    const id = ++transferSeq.current;
-    activeTransfer.current = { id, label };
-    setBusy(true);
-    setJob(`${label}中…`);
-    try {
-      const result = await api.runTransfer(id, { kind, sources, destination, policy, verify });
-      let summary = `已${label}：成功 ${result.succeeded}`;
-      if (verify && result.verified) summary += `（已驗證 ${result.verified}）`;
-      if (result.skipped > 0) summary += `，略過 ${result.skipped}`;
-      if (result.errors.length > 0) summary += `，失敗 ${result.errors.length}（${result.errors[0]}）`;
-      if (result.cancelled) summary += "，其餘已取消";
-      setJob(summary);
-    } catch (e) {
-      setJob(`${label}失敗：${(e as Error).message}`);
-    } finally {
-      activeTransfer.current = null;
-      setBusy(false);
-      await Promise.all([source.refresh(), target.refresh()]);
-    }
-  };
-
-  const remove = async (source: PaneHandle, target: PaneHandle) => {
-    const paths = source.selectedPaths();
-    if (paths.length === 0) {
-      source.showStatus("請先選取要刪除的項目");
-      return;
-    }
-    setJob(`正在把 ${paths.length} 個項目移到資源回收筒…`);
-    try {
-      const errors = await api.deleteToTrash(paths);
-      setJob(
-        errors.length === 0
-          ? `已把 ${paths.length} 個項目移到資源回收筒`
-          : `有 ${errors.length} 個項目無法刪除（${errors[0]}）`,
-      );
-    } catch (e) {
-      setJob(`刪除失敗：${(e as Error).message}`);
-    }
+    await transferPaths(kind, sources, destination, source);
     await Promise.all([source.refresh(), target.refresh()]);
   };
+
+  const ops = useFileOps({ setJob, runJob, transferPaths, refreshFolders });
 
   const openRename = (source: PaneHandle, target: PaneHandle) => {
     const chosen = source.selectedPaths();
@@ -261,28 +361,13 @@ export function App() {
     setModal(null);
     try {
       const done = await api.applyRename(sources, rules);
-      setJournal(done);
       setJob(`已改名 ${done.applied.length} 個項目（Ctrl+Z 可復原）`);
     } catch (e) {
       setJob(`改名失敗，已全部還原：${(e as Error).message}`);
     }
+    ops.syncJournal();
     await Promise.all([source.refresh(), target.refresh()]);
     source.focus();
-  };
-
-  const undoRename = async () => {
-    if (!journal) {
-      setJob("沒有可以復原的改名");
-      return;
-    }
-    try {
-      await api.undoRename(journal);
-      setJob(`已復原 ${journal.applied.length} 個項目的名稱`);
-      setJournal(null);
-    } catch (e) {
-      setJob(`復原失敗：${(e as Error).message}`);
-    }
-    await refreshFolders([...new Set(journal.applied.map((i) => i.directory))]);
   };
 
   const onCommand = (t: Tab, side: Side, command: PaneCommand) => {
@@ -298,11 +383,23 @@ export function App() {
       case "move":
         return void transfer("move", source, target);
       case "delete":
-        return void remove(source, target);
+        return ops.trash(source);
+      case "deletePermanently":
+        return ops.askPermanentDelete(source);
       case "rename":
         return openRename(source, target);
-      case "undoRename":
-        return void undoRename();
+      case "undo":
+        return ops.undo();
+      case "redo":
+        return ops.redo();
+      case "clipCopy":
+        return ops.copyToClipboard(source);
+      case "clipCut":
+        return ops.cutToClipboard(source);
+      case "paste":
+        return ops.paste(source);
+      case "newFolder":
+        return ops.newFolder(source);
       case "extract":
         return void extractToOther(source, target, setJob);
       case "hash": {
@@ -313,32 +410,148 @@ export function App() {
     }
   };
 
-  // 全域快捷鍵：分頁操作，並擋掉瀏覽器預設的重新整理、尋找等行為。
+  // ---- 指令登錄表 ----
+  const ctxFor = (t: Tab, side: Side): CommandContext => ({ tabId: t.id, side, source: pane(t, side), target: pane(t, other(side)) });
+  const activeCtx = (): CommandContext | null => (tab ? ctxFor(tab, tab.active) : null);
+  const focusActive = () => {
+    if (tab) pane(tab, tab.active)?.focus();
+  };
+
+  const navigateTo = (ctx: CommandContext, path: string) => {
+    const target = ctx.source;
+    if (!target) return;
+    void target.navigate(path).then(() => target.focus());
+  };
+
+  /** 加入我的最愛：選取中的資料夾；沒有選取資料夾時加入目前的資料夾。 */
+  const addFavorites = (paths: string[], at?: number) => {
+    let next = favorites;
+    const added: string[] = [];
+    let index = at ?? favorites.length;
+    for (const path of paths) {
+      if (indexOfFavorite(next, path) >= 0) continue;
+      next = addFavorite(next, path, index++);
+      added.push(defaultFavoriteName(path));
+    }
+    setFavorites(next);
+    if (added.length === 0) setJob(paths.length > 1 ? "這些資料夾都已在我的最愛中" : `「${defaultFavoriteName(paths[0] ?? "")}」已在我的最愛中`);
+    else setJob(`已加入我的最愛：${added.join("、")}`);
+  };
+
+  const removeFav = (index: number) => {
+    const result = removeFavorite(favorites, index);
+    if (!result) return;
+    setFavorites(result.list);
+    setRemoval(result);
+    setJob(`已從我的最愛移除「${result.removed.name}」`);
+  };
+
+  const undoRemoveFav = () => {
+    if (!removal) return;
+    setFavorites(undoRemoval(favorites, removal));
+    setJob(`已復原「${removal.removed.name}」`);
+    setRemoval(null);
+    focusActive();
+  };
+
+  const toggleSidebar = () => setSidebar((s) => ({ ...s, collapsed: !s.collapsed }));
+
+  const commands: AppCommand[] = buildCommands({
+    tabCount: tabs?.length ?? 0,
+    closedCount: closedTabs.length,
+    addTab,
+    closeSelectedTab: () => closeTab(selected),
+    cycleTab: (delta) => tabs && setSelected((s) => (s + delta + tabs.length) % tabs.length),
+    selectTab: (index) => tabs && index < tabs.length && setSelected(index),
+    reopenTab,
+    switchPane: (ctx) => {
+      updateTab(ctx.tabId, { active: other(ctx.side) });
+      ctx.target?.focus();
+    },
+    toggleHidden: (ctx) => {
+      const t = tabs?.find((x) => x.id === ctx.tabId);
+      if (t) updateTab(t.id, { [hiddenKey(ctx.side)]: !t[hiddenKey(ctx.side)] } as Partial<Tab>);
+    },
+    openSearch: () => setSearchOpen(true),
+    comparing: tools.comparing,
+    toggleCompare: tools.toggleCompare,
+    syncOn: tools.sync.on,
+    toggleSync: tools.sync.toggle,
+    verifyCopies: tools.verifyCopies,
+    setVerifyCopies: tools.setVerifyCopies,
+    previewPanel,
+    togglePreviewPanel: () => setPreviewPanel((v) => !v),
+    sidebarCollapsed: sidebar.collapsed,
+    toggleSidebar,
+    openPalette: () => {
+      const ctx = activeCtx();
+      if (ctx) setPalette({ ctx, query: "" });
+    },
+    addFavorites: (ctx) => {
+      const source = ctx.source;
+      if (!source) return;
+      const folders = source.info().selectedFolders;
+      addFavorites(folders.length > 0 ? folders : [source.path()]);
+    },
+    favorites,
+    places,
+    drives,
+    navigate: navigateTo,
+  });
+  const commandsRef = useRef(commands);
+  commandsRef.current = commands;
+
+  /** 檔案清單上的按鍵：所有指令都可以（對這個窗格執行）。 */
+  const paneShortcut = (t: Tab, side: Side) => (e: React.KeyboardEvent) => {
+    const ctx = ctxFor(t, side);
+    const command = findByKey(commandsRef.current, e);
+    if (!command) return false;
+    command.run(ctx);
+    return true;
+  };
+
+  /** 右鍵選單項目：名稱、快捷鍵、能不能用都來自指令登錄表。 */
+  const menuCommand = (t: Tab, side: Side) => (id: string, hideWhenDisabled?: boolean): MenuItem | null => {
+    const command = commandsRef.current.find((c) => c.id === id);
+    if (!command) return null;
+    const ctx = ctxFor(t, side);
+    const enabled = command.enabled?.(ctx) ?? true;
+    if (!enabled && hideWhenDisabled) return null;
+    return { label: command.title, shortcut: shortcutLabel(command), disabled: !enabled, action: () => command.run(ctx) };
+  };
+
+  const runFromPalette = (command: AppCommand) => {
+    if (!palette) return;
+    const { ctx } = palette;
+    setPalette(null);
+    const next = pushRecent(recent, command.id);
+    setRecent(next);
+    try {
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    } catch {
+      /* 存不了就算了 */
+    }
+    // 先把焦點還給清單，指令若要開對話框或輸入框會再把焦點移過去
+    ctx.source?.focus();
+    command.run(ctx);
+  };
+
+  // 全域快捷鍵：焦點不在檔案清單時（例如搜尋框、側邊欄）只處理分頁、搜尋等全域指令，
+  // 並擋掉瀏覽器預設的重新整理、尋找、書籤、歷程記錄等行為。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase();
-      if (e.ctrlKey && key === "t") {
+      const ctx = activeCtxRef.current();
+      const command = ctx ? findByKey(commandsRef.current, e, true) : undefined;
+      if (command && ctx) {
         e.preventDefault();
-        addTab();
-      } else if (e.ctrlKey && key === "w") {
-        e.preventDefault();
-        closeTab(selected);
-      } else if (e.ctrlKey && e.shiftKey && key === "d") {
-        e.preventDefault();
-        tools.toggleCompare();
-      } else if (e.ctrlKey && e.shiftKey && key === "s") {
-        e.preventDefault();
-        tools.sync.toggle();
-      } else if (e.ctrlKey && key === "e") {
-        e.preventDefault();
-        setSearchOpen(true);
-      } else if (e.ctrlKey && key === "tab") {
-        e.preventDefault();
-        if (tabs) setSelected((s) => (s + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length);
-      } else if (e.ctrlKey && key === "p") {
-        e.preventDefault();
-        setPreviewPanel((v) => !v);
-      } else if (e.key === "F5" || e.key === "F3" || e.key === "F7" || (e.ctrlKey && ["r", "f", "p", "g", "j", "u"].includes(key))) {
+        command.run(ctx);
+      } else if (
+        e.key === "F5" ||
+        e.key === "F3" ||
+        e.key === "F7" ||
+        (e.ctrlKey && ["r", "f", "p", "g", "j", "u", "d", "h", "b", "w"].includes(key))
+      ) {
         e.preventDefault();
       }
     };
@@ -349,7 +562,9 @@ export function App() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("contextmenu", noMenu);
     };
-  }, [addTab, closeTab, selected, tabs, tools]);
+  }, []);
+  const activeCtxRef = useRef(activeCtx);
+  activeCtxRef.current = activeCtx;
 
   const titles = useMemo(() => tabs?.map((t) => folderName(t.active === "left" ? t.left : t.right)) ?? [], [tabs]);
 
@@ -358,13 +573,30 @@ export function App() {
   return (
     <div className="app">
       <header className="tabbar" role="tablist">
+        <button
+          className={`sidebar-toggle${sidebar.collapsed ? "" : " on"}`}
+          title={sidebar.collapsed ? "顯示側邊欄（Ctrl+B）" : "隱藏側邊欄（Ctrl+B）"}
+          aria-pressed={!sidebar.collapsed}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={toggleSidebar}
+        >
+          ☰
+        </button>
         {tabs.map((t, i) => (
           <div
             key={t.id}
             role="tab"
             aria-selected={i === selected}
             className={`tab${i === selected ? " selected" : ""}`}
-            title={t.active === "left" ? t.left : t.right}
+            title={`${t.active === "left" ? t.left : t.right}${i < 9 ? `（Ctrl+${i + 1}）` : ""}`}
+            draggable
+            onDragStart={(e) => {
+              // 把分頁拖到側邊欄：加入作用中窗格的資料夾
+              const path = t.active === "left" ? t.left : t.right;
+              e.dataTransfer.setData(FOLDER_DRAG_TYPE, JSON.stringify([path]));
+              e.dataTransfer.setData("text/plain", path);
+              e.dataTransfer.effectAllowed = "link";
+            }}
             onMouseDown={(e) => {
               if (e.button === 1) {
                 e.preventDefault();
@@ -393,6 +625,34 @@ export function App() {
         </button>
       </header>
 
+      <div className="body">
+      {!sidebar.collapsed && (
+        <Sidebar
+          width={sidebar.width}
+          favorites={favorites}
+          drives={drives}
+          places={places}
+          currentPath={tab.active === "left" ? tab.left : tab.right}
+          removed={removal?.removed ?? null}
+          onNavigate={(path, otherPane) => {
+            const ctx = ctxFor(tab, otherPane ? other(tab.active) : tab.active);
+            if (otherPane) updateTab(tab.id, { active: ctx.side });
+            navigateTo(ctx, path);
+          }}
+          onAddFolders={(paths, at) => addFavorites(paths, at)}
+          onMove={(from, to) => setFavorites((list) => moveFavorite(list, from, to))}
+          onRename={(index, name) => setFavorites((list) => renameFavorite(list, index, name))}
+          onRemove={removeFav}
+          onUndoRemove={undoRemoveFav}
+          onDismissRemoved={() => setRemoval(null)}
+          onResize={(width) => setSidebar((s) => ({ ...s, width }))}
+          onCollapse={() => {
+            setSidebar((s) => ({ ...s, collapsed: true }));
+            focusActive();
+          }}
+          onFocusList={focusActive}
+        />
+      )}
       <main className={`workspace${previewPanel ? " with-preview" : ""}`}>
         {tabs.map((t, i) => (
           <div key={t.id} className="dual" style={{ display: i === selected ? "grid" : "none" }}>
@@ -418,12 +678,24 @@ export function App() {
                 }}
                 onCommand={(command) => onCommand(t, side, command)}
                 onCursorChange={(path) => onCursorChange(t, side, path)}
+                showHidden={t[hiddenKey(side)]}
+                onShortcut={paneShortcut(t, side)}
+                menuCommand={menuCommand(t, side)}
+                onOpenPalette={(query) => setPalette({ ctx: ctxFor(t, side), query })}
+                cutKeys={ops.cutKeys}
+                initialSort={side === "left" ? t.leftSort : t.rightSort}
+                onSortChange={(sort) => updateTab(t.id, side === "left" ? { leftSort: sort } : { rightSort: sort })}
+                onInlineRename={(path, name) => {
+                  const handle = pane(t, side);
+                  return handle ? ops.renameInline(handle, path, name) : Promise.reject(new Error("窗格已關閉"));
+                }}
               />
             ))}
           </div>
         ))}
         {previewPanel && <PreviewPanel path={panelPath} onClose={() => setPreviewPanel(false)} />}
       </main>
+      </div>
 
       <CompareBar
         compare={tools.compare}
@@ -441,9 +713,14 @@ export function App() {
             取消
           </button>
         )}
-        {journal && (
-          <button onClick={() => void undoRename()} title="Ctrl+Z">
-            復原改名
+        {ops.journal.undo && (
+          <button className="undo-button" onClick={() => (ops.undo(), pane(tab, tab.active)?.focus())} title={`復原：${ops.journal.undo}（Ctrl+Z）`}>
+            復原
+          </button>
+        )}
+        {ops.journal.redo && (
+          <button className="redo-button" onClick={() => (ops.redo(), pane(tab, tab.active)?.focus())} title={`重做：${ops.journal.redo}（Ctrl+Y）`}>
+            重做
           </button>
         )}
         <button onClick={() => setPreviewPanel((v) => !v)} title="顯示或隱藏預覽窗格（Ctrl+P）">
@@ -457,7 +734,7 @@ export function App() {
           verifyCopies={tools.verifyCopies}
           onToggleVerify={tools.setVerifyCopies}
         />
-        <span className="hints">Ctrl+E 搜尋・Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Tab 切換窗格</span>
+        <span className="hints">Ctrl+Shift+P 指令・Ctrl+E 搜尋・Space 預覽・F5 複製・F6 移動・F2 改名・Del 刪除・Ctrl+Z 復原・Tab 切換窗格</span>
       </footer>
 
       <SearchPanel
@@ -474,6 +751,20 @@ export function App() {
         }}
       />
 
+      {palette && (
+        <CommandPalette
+          commands={commands}
+          ctx={palette.ctx}
+          initialQuery={palette.query}
+          recent={recent}
+          onRun={runFromPalette}
+          onClose={() => {
+            setPalette(null);
+            palette.ctx.source?.focus();
+          }}
+        />
+      )}
+
       {modal?.kind === "conflict" && (
         <ConflictDialog conflicts={modal.conflicts} destinationName={modal.destination} onChoose={modal.resolve} />
       )}
@@ -488,6 +779,7 @@ export function App() {
           }}
         />
       )}
+      {ops.dialogs}
       {modal?.kind === "hash" && (
         <HashDialog
           paths={modal.paths}

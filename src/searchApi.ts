@@ -17,6 +17,10 @@ export const searchApi = {
   status: () => call<SearchStatus>("search_status"),
   cancel: () => call<void>("search_cancel"),
   query: (text: string, options: SearchQueryOptions) => call<SearchResponse>("search_query", { text, options }),
+  /** 記下從搜尋結果開啟或跳過去的項目（常用的之後排前面）。 */
+  recordOpen: (path: string) => call<void>("search_record_open", { path }),
+  /** 由索引算出資料夾大小（底下所有檔案的總和）；不在索引裡或有檔案大小未知時是 null。 */
+  folderSizeFromIndex: (path: string) => call<number | null>("folder_size_from_index", { path }),
   onStatus: (handler: (s: SearchStatus) => void): Promise<UnlistenFn> =>
     listen<SearchStatus>("search-status", (e) => handler(e.payload)),
 };

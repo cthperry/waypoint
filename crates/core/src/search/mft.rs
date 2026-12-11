@@ -3,6 +3,7 @@
 //!
 //! 需要開啟磁碟區（`\\.\C:`），一般要系統管理員權限；拿不到時呼叫端改用逐一列舉。
 //! 這個方法拿不到大小與修改時間，索引裡標為「未知」，查詢或顯示需要時才讀檔案系統。
+//! 每個項目另外記下檔案參照編號，並記下列舉當下的變更日誌位置，之後由 [`super::usn`] 增量更新。
 //!
 //! 記錄解析與組樹是一般程式碼（可在任何平台測試），只有呼叫 Windows API 的部分限定 Windows。
 
@@ -112,7 +113,7 @@ pub(crate) fn assemble(records: Records, root: &str, sep: char, cancel: &AtomicB
         for &i in by_parent[start..].iter().take_while(|&&i| records.list[i as usize].parent == frn) {
             let r = &records.list[i as usize];
             let is_dir = r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
-            let child = builder.push(
+            let child = builder.push_frn(
                 id,
                 &NewEntry {
                     name: records.name(r),
@@ -120,6 +121,7 @@ pub(crate) fn assemble(records: Records, root: &str, sep: char, cancel: &AtomicB
                     hidden: r.attrs & FILE_ATTRIBUTE_HIDDEN != 0,
                     ..Default::default()
                 },
+                r.frn,
             );
             if child == NONE {
                 break;
@@ -163,13 +165,14 @@ pub fn build(root: &std::path::Path, progress: &std::sync::atomic::AtomicU64, ca
     let wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
 
     let mut fs_name = [0u16; 32];
+    let mut serial = 0u32;
     // SAFETY: 所有指標都指向正確大小的緩衝區或為空。
     let ok = unsafe {
         GetVolumeInformationW(
             wide(&format!("{letter}:\\")).as_ptr(),
             std::ptr::null_mut(),
             0,
-            std::ptr::null_mut(),
+            &mut serial,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             fs_name.as_mut_ptr(),
@@ -254,7 +257,16 @@ pub fn build(root: &std::path::Path, progress: &std::sync::atomic::AtomicU64, ca
         input.StartFileReferenceNumber = next;
     }
     drop(volume);
-    Ok(assemble(records, &format!("{letter}:\\"), '\\', cancel))
+    let mut idx = assemble(records, &format!("{letter}:\\"), '\\', cancel);
+    // 記下列舉時的日誌位置：之後從這裡接著讀，列舉期間的變更也會補上（重複套用沒關係）。
+    if has_journal {
+        idx.set_journal(Some(super::index::JournalState {
+            volume_serial: serial as u64,
+            journal_id: journal.UsnJournalID,
+            next_usn: journal.NextUsn,
+        }));
+    }
+    Ok(idx)
 }
 
 #[cfg(test)]

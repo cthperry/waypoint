@@ -1,5 +1,5 @@
 // 產生介面截圖供目視檢查：node e2e/screenshots.mjs [輸出資料夾] [縮放倍率]
-// 預設輸出到 e2e/.out/，倍率 1；淺色與深色各一組（主畫面、右鍵選單、衝突對話框、批次改名）。
+// 預設輸出到 e2e/.out/，倍率 1；淺色與深色各一組（主畫面、側邊欄、命令面板、右鍵選單、衝突對話框、批次改名）。
 import { mkdir } from "node:fs/promises";
 import { startServer, launch, openApp } from "./harness.mjs";
 
@@ -12,7 +12,21 @@ const server = await startServer();
 const browser = await launch({ scrollbars: true });
 try {
   for (const colorScheme of ["light", "dark"]) {
-    const { page, context, errors } = await openApp(browser, server.url, { colorScheme, deviceScaleFactor: scale });
+    const HOME = "C:\\Users\\perry";
+    const config = {
+      session: {
+        tabs: [{ left: HOME, right: `${HOME}\\Downloads`, active: "left" }],
+        selected: 0,
+        favorites: [
+          { name: "Documents", path: `${HOME}\\Documents` },
+          { name: "季報", path: `${HOME}\\Documents\\Reports` },
+          { name: "相片 2026", path: `${HOME}\\Pictures\\2026` },
+          { name: "備份", path: "D:\\Backup" },
+        ],
+        sidebar: { collapsed: false, width: 200 },
+      },
+    };
+    const { page, context, errors } = await openApp(browser, server.url, { colorScheme, deviceScaleFactor: scale, config });
     const left = page.locator(".pane").nth(0);
     const right = page.locator(".pane").nth(1);
 
@@ -25,6 +39,20 @@ try {
     await page.keyboard.press("Control+Tab");
     await page.waitForTimeout(150);
     await page.screenshot({ path: out(`main-${colorScheme}.png`) });
+
+    // 側邊欄：滑鼠停在一個我的最愛上（顯示移除按鈕），目前位置標示
+    await page.locator(".side-item.favorite", { hasText: "季報" }).hover();
+    await page.screenshot({ path: out(`sidebar-${colorScheme}.png`) });
+    await page.mouse.move(700, 500);
+
+    // 命令面板：空白查詢與模糊篩選
+    await page.keyboard.press("Control+Shift+P");
+    await page.locator(".palette").waitFor();
+    await page.screenshot({ path: out(`palette-${colorScheme}.png`) });
+    await page.keyboard.type("複製");
+    await page.locator(".palette-hit").first().waitFor();
+    await page.screenshot({ path: out(`palette-filter-${colorScheme}.png`) });
+    await page.keyboard.press("Escape");
 
     // 磁碟選單
     await left.locator(".drive-button").click();

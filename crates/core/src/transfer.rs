@@ -61,6 +61,18 @@ pub struct Outcome {
     pub cancelled: bool,
     /// 已驗證內容一致的項目數。
     pub verified: usize,
+    /// 完成的項目（復原用，不傳給介面）。
+    #[serde(skip)]
+    pub placed: Vec<Placed>,
+}
+
+/// 一個完成的複製或移動。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// 目的地原本的同名項目被覆蓋掉了。
+    pub replaced: bool,
 }
 
 /// 跨磁碟移動時，目的地已完整，只是來源沒刪乾淨。
@@ -115,14 +127,17 @@ pub fn run(job: &Job, mut progress: impl FnMut(Progress), cancel: &AtomicBool) -
         progress(Progress { done, total, current: Some(name.clone()) });
 
         let result = match transfer_one(job, &source, &dest, &name, cancel) {
-            Ok(Some(target)) if job.verify && job.kind == Kind::Copy => verify(&source, &target, cancel).map(|()| {
+            Ok(Some((target, replaced))) if job.verify && job.kind == Kind::Copy => verify(&source, &target, cancel).map(|()| {
                 outcome.verified += 1;
-                Some(target)
+                Some((target, replaced))
             }),
             other => other,
         };
         match result {
-            Ok(Some(_)) => outcome.succeeded += 1,
+            Ok(Some((target, replaced))) => {
+                outcome.succeeded += 1;
+                outcome.placed.push(Placed { source, target, replaced });
+            }
             Ok(None) => outcome.skipped += 1,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 outcome.cancelled = true;
@@ -146,8 +161,8 @@ fn verify(source: &Path, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
-/// 回傳 Ok(Some(目的地)) 表示完成，Ok(None) 表示略過。
-fn transfer_one(job: &Job, source: &Path, dest: &Path, name: &str, cancel: &AtomicBool) -> io::Result<Option<PathBuf>> {
+/// 回傳 Ok(Some((目的地, 是否覆蓋了既有項目))) 表示完成，Ok(None) 表示略過。
+fn transfer_one(job: &Job, source: &Path, dest: &Path, name: &str, cancel: &AtomicBool) -> io::Result<Option<(PathBuf, bool)>> {
     let meta = fs::symlink_metadata(source).map_err(|_| fail("來源已不存在。"))?;
     let is_dir = meta.is_dir() || (meta.file_type().is_symlink() && source.is_dir() && job.kind == Kind::Copy);
     if is_dir && paths::is_same_or_inside_resolved(dest, source) {
@@ -163,7 +178,7 @@ fn transfer_one(job: &Job, source: &Path, dest: &Path, name: &str, cancel: &Atom
     if same_item || !paths::exists(&target) {
         let target = if same_item { dest.join(paths::unique_name(dest, name, is_dir)) } else { target };
         transfer(job.kind, source, &target, is_dir, cancel)?;
-        return Ok(Some(target));
+        return Ok(Some((target, false)));
     }
 
     match job.policy {
@@ -171,13 +186,33 @@ fn transfer_one(job: &Job, source: &Path, dest: &Path, name: &str, cancel: &Atom
         Policy::KeepBoth => {
             let target = dest.join(paths::unique_name(dest, name, is_dir));
             transfer(job.kind, source, &target, is_dir, cancel)?;
-            Ok(Some(target))
+            Ok(Some((target, false)))
         }
         Policy::Overwrite => {
             replace_existing(job.kind, source, &target, is_dir, cancel)?;
-            Ok(Some(target))
+            Ok(Some((target, true)))
         }
     }
+}
+
+/// 把一個項目複製或移動到指定的完整路徑（復原／重做用）。目的地已存在時拒絕。
+pub fn place(kind: Kind, source: &Path, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(source).map_err(|_| fail(format!("「{}」已不存在。", file_name(source))))?;
+    let is_dir = meta.is_dir() || (meta.file_type().is_symlink() && source.is_dir() && kind == Kind::Copy);
+    if is_dir && paths::is_same_or_inside_resolved(target, source) {
+        return Err(fail("不能把資料夾放進它自己裡面。"));
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.is_dir() {
+            return Err(fail(format!("「{}」已不存在。", paths::to_string(parent))));
+        }
+    }
+    transfer(kind, source, target, is_dir, cancel)
+}
+
+/// 刪除剛建立的項目（重做失敗時收拾用）。
+pub(crate) fn discard(path: &Path) {
+    try_delete(path)
 }
 
 fn temp_sibling(target: &Path, tag: &str) -> PathBuf {
@@ -376,6 +411,41 @@ mod tests {
         assert!(!src.join("a.txt").exists());
         assert!(!folder.exists());
         assert_eq!(read(&dst.join("case").join("r.txt")), "R");
+    }
+
+    #[test]
+    fn finished_items_are_reported_for_undo() {
+        let (_t, src, dst) = setup();
+        fs::write(src.join("a.txt"), "new").unwrap();
+        fs::write(src.join("b.txt"), "B").unwrap();
+        fs::write(dst.join("a.txt"), "old").unwrap();
+        let out = go(&job(Kind::Copy, &[&src.join("a.txt"), &src.join("b.txt")], &dst, Policy::KeepBoth));
+        assert_eq!(
+            out.placed,
+            [
+                Placed { source: src.join("a.txt"), target: dst.join("a - 複本.txt"), replaced: false },
+                Placed { source: src.join("b.txt"), target: dst.join("b.txt"), replaced: false },
+            ]
+        );
+        let out = go(&job(Kind::Copy, &[&src.join("a.txt")], &dst, Policy::Overwrite));
+        assert!(out.placed[0].replaced);
+        let out = go(&job(Kind::Copy, &[&src.join("a.txt")], &dst, Policy::Skip));
+        assert!(out.placed.is_empty());
+        assert!(!serde_json::to_string(&out).unwrap().contains("placed"));
+    }
+
+    #[test]
+    fn place_puts_an_item_at_an_exact_path() {
+        let (_t, src, dst) = setup();
+        fs::write(src.join("a.txt"), "A").unwrap();
+        let none = AtomicBool::new(false);
+        place(Kind::Copy, &src.join("a.txt"), &dst.join("x.txt"), &none).unwrap();
+        assert_eq!(read(&dst.join("x.txt")), "A");
+        assert!(place(Kind::Copy, &src.join("a.txt"), &dst.join("x.txt"), &none).is_err(), "目的地已存在");
+        place(Kind::Move, &dst.join("x.txt"), &src.join("y.txt"), &none).unwrap();
+        assert!(!dst.join("x.txt").exists());
+        assert!(place(Kind::Move, &src.join("gone"), &dst.join("z"), &none).is_err());
+        assert!(place(Kind::Copy, &src, &src.join("inner"), &none).is_err());
     }
 
     #[test]
